@@ -1,5 +1,5 @@
 //! Wallpaper Engine: finds it, lists its wallpapers, and tells it what to show using its own
-//! documented commands. Video wallpapers are played by Notch, without Wallpaper Engine running.
+//! documented commands. Video wallpapers are played by Synorama, without Wallpaper Engine running.
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
@@ -22,7 +22,7 @@ const PROGRAMS: [&str; 2] = ["wallpaper64.exe", "wallpaper32.exe"];
 #[derive(Clone, PartialEq, Debug)]
 pub struct Project {
     pub title: String,
-    /// Notch can play this by itself.
+    /// Synorama can play this by itself.
     pub video: bool,
     /// The video, or the project.json for Wallpaper Engine.
     pub path: PathBuf,
@@ -174,7 +174,7 @@ pub fn close() {
     control(false, vec![vec!["closeWallpaper".into()]]);
 }
 
-/// Whether its own settings still name this project. It may have been closed by Notch since.
+/// Whether its own settings still name this project. It may have been closed by Synorama since.
 fn remembers(settings: &str, project: &str) -> bool {
     let Some(folder) = Path::new(project).parent().filter(|f| !f.as_os_str().is_empty()) else { return false };
     let plain = |t: &str| t.to_lowercase().replace("\\\\", "/").replace('\\', "/");
@@ -182,7 +182,7 @@ fn remembers(settings: &str, project: &str) -> bool {
     plain(chosen).contains(&(plain(&folder.to_string_lossy()) + "/"))
 }
 
-/// At sign-in it shows its last wallpaper again, even one that Notch has replaced since.
+/// At sign-in it shows its last wallpaper again, even one that Synorama has replaced since.
 /// One picked in its own window is left alone.
 pub fn close_later(project: String) {
     std::thread::spawn(move || {

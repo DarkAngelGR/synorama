@@ -27,7 +27,7 @@ pub struct Shelf {
     pub items: Vec<Item>,
 }
 
-/// The icon for this kind of file. Looks at the name only, so a slow drive cannot stall Notch.
+/// The icon for this kind of file. Looks at the name only, so a slow drive cannot stall Synorama.
 fn icon(f: &Factories, path: &Path, folder: bool) -> Option<IWICBitmapSource> {
     unsafe {
         let mut info = SHFILEINFOW::default();
@@ -214,7 +214,7 @@ mod tests {
     #[test]
     fn files_survive_the_round_trip() {
         unsafe { OleInitialize(None).unwrap() };
-        let folder = std::env::temp_dir().join(format!("notch shelf test {}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("synorama shelf test {}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let paths = vec![folder.join("one.txt"), folder.join("two é.txt")];
         paths.iter().for_each(|p| std::fs::write(p, "x").unwrap());

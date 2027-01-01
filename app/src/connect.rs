@@ -37,7 +37,7 @@ pub fn register() {
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: paper,
-            lpszClassName: w!("NotchConnect"),
+            lpszClassName: w!("SynoramaConnect"),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -53,7 +53,7 @@ pub fn open(which: usize, address: &str, has_key: bool) {
         let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, GetSystemMetrics(SM_CYSCREEN) / 3);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let title = HSTRING::from(format!("Connect to {}", NAMES[which]));
-        let Ok(window) = CreateWindowExW(WS_EX_TOPMOST, w!("NotchConnect"), &title, style, x, y, w, h, None, None, None, None) else { return };
+        let Ok(window) = CreateWindowExW(WS_EX_TOPMOST, w!("SynoramaConnect"), &title, style, x, y, w, h, None, None, None, None) else { return };
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), 4);
         let part = |class: PCWSTR, text: &str, style: WINDOW_STYLE, (x, y, w, h): (i32, i32, i32, i32), id: i32| {
@@ -104,7 +104,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 if why.is_empty() {
                     let _ = DestroyWindow(hwnd);
                 } else {
-                    MessageBoxW(Some(hwnd), &HSTRING::from(why), w!("Notch"), MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(Some(hwnd), &HSTRING::from(why), w!("Synorama"), MB_OK | MB_ICONINFORMATION);
                 }
             }
             WM_COMMAND if wparam.0 & 0xffff == 2 => {

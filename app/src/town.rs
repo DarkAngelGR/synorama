@@ -34,7 +34,7 @@ pub fn register() {
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: paper,
-            lpszClassName: w!("NotchTown"),
+            lpszClassName: w!("SynoramaTown"),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -50,7 +50,7 @@ pub fn open(current: &str) {
         let (w, h) = (420, 170);
         let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, GetSystemMetrics(SM_CYSCREEN) / 3);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-        let Ok(window) = CreateWindowExW(WS_EX_TOPMOST, w!("NotchTown"), w!("Notch weather"), style, x, y, w, h, None, None, None, None) else { return };
+        let Ok(window) = CreateWindowExW(WS_EX_TOPMOST, w!("SynoramaTown"), w!("Synorama weather"), style, x, y, w, h, None, None, None, None) else { return };
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), 4);
         let font = (Some(WPARAM(PAPERS.get().2 as usize)), Some(LPARAM(1)));

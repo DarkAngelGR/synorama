@@ -82,7 +82,7 @@ fn desktop_window(width: i32, height: i32) -> Result<HWND> {
         };
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_NOACTIVATE,
-            w!("NotchWallpaper"),
+            w!("SynoramaWallpaper"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WS_DISABLED,
             0,
@@ -215,7 +215,7 @@ mod live {
             GetProcessTimes(GetCurrentProcess(), a, b, kernel, user).unwrap();
             (kernel.dwLowDateTime as f64 + user.dwLowDateTime as f64) / 1e7
         };
-        unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedure), lpszClassName: w!("NotchWallpaper"), ..Default::default() }) };
+        unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedure), lpszClassName: w!("SynoramaWallpaper"), ..Default::default() }) };
         let look = |hwnd| unsafe {
             use windows::Win32::Graphics::Gdi::*;
             let dc = GetDC(Some(hwnd));
@@ -243,17 +243,17 @@ mod live {
     }
 
     /// Plays a video behind the desktop icons for some seconds and counts frames.
-    /// NOTCH_VIDEO=path cargo test -- --ignored --nocapture live_video
+    /// SYNORAMA_VIDEO=path cargo test -- --ignored --nocapture live_video
     #[test]
     #[ignore]
     fn live_video_plays_smoothly() {
         unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             DefWindowProcW(h, m, w, l)
         }
-        let video = std::env::var("NOTCH_VIDEO").expect("NOTCH_VIDEO");
+        let video = std::env::var("SYNORAMA_VIDEO").expect("SYNORAMA_VIDEO");
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
-            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: w!("NotchWallpaper"), ..Default::default() });
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: w!("SynoramaWallpaper"), ..Default::default() });
             let w = Wallpaper::new(4, &video, 1920, 1080).unwrap();
             let Content::Video(engine) = &w.content else { panic!("not a video") };
             let extra: IMFMediaEngineEx = engine.cast().unwrap();

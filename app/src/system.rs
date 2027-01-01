@@ -1,4 +1,4 @@
-﻿//! What Notch reads from Windows: volume, CPU, memory, the current song, full screen.
+﻿//! What Synorama reads from Windows: volume, CPU, memory, the current song, full screen.
 use crate::draw::Factories;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -459,7 +459,7 @@ fn title_of(h: HWND) -> String {
     String::from_utf16_lossy(&name[..n.max(0) as usize])
 }
 
-/// Recognised by window name only: Notch never opens or touches a game's process.
+/// Recognised by window name only: Synorama never opens or touches a game's process.
 pub fn is_game(h: HWND) -> bool {
     match class_of(h).as_str() {
         "UnrealWindow" => title_of(h).trim() == "VALORANT",

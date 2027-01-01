@@ -1,11 +1,11 @@
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\notch.manifest");
+    println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\synorama.manifest");
     println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
-    println!("cargo:rerun-if-changed=notch.manifest");
+    println!("cargo:rerun-if-changed=synorama.manifest");
 
-    // The part of Notch that Explorer loads, built into the program.
+    // The part of Synorama that Explorer loads, built into the program.
     let out = std::env::var("OUT_DIR").unwrap();
     let cargo = std::env::var("CARGO").unwrap();
     let built = std::process::Command::new(cargo)

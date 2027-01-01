@@ -1,4 +1,4 @@
-//! Notch: island, desktop widgets and live wallpaper. No admin, no injection.
+//! Synorama: island, desktop widgets and live wallpaper. No admin, no injection.
 //! The network is used only by online.rs (weather, lyrics) and library.rs (your own servers).
 #![windows_subsystem = "windows"]
 
@@ -60,7 +60,7 @@ pub const WM_NOTES_SAVED: u32 = WM_APP + 2;
 const WM_MIXER: u32 = WM_APP + 3;
 const WM_ONLINE: u32 = WM_APP + 4;
 const WM_SHRUNK: u32 = WM_APP + 5;
-/// Notch was started a second time: show the settings.
+/// Synorama was started a second time: show the settings.
 const WM_AGAIN: u32 = WM_APP + 6;
 const WM_LIBRARY: u32 = WM_APP + 7;
 const WM_SONG: u32 = WM_APP + 8;
@@ -672,7 +672,7 @@ impl App {
             }
         };
         fill(&mut data.szInfo, message);
-        fill(&mut data.szInfoTitle, "Notch");
+        fill(&mut data.szInfoTitle, "Synorama");
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
@@ -1500,16 +1500,16 @@ fn command_line() -> String {
 }
 
 fn starts_with_windows() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Notch"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Synorama"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
 fn set_start_with_windows(on: bool) {
     unsafe {
         if on {
             let value: Vec<u16> = command_line().encode_utf16().chain([0]).collect();
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Notch"), REG_SZ.0, Some(value.as_ptr().cast()), (value.len() * 2) as u32);
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Synorama"), REG_SZ.0, Some(value.as_ptr().cast()), (value.len() * 2) as u32);
         } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Notch"));
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Synorama"));
         }
     }
 }
@@ -1574,7 +1574,7 @@ fn menu(main: HWND) {
         let _ = AppendMenuW(root, MF_POPUP, items.0 as usize, w!("Widgets"));
         add(root, id::GAME_MODE, "Game mode", c.game_mode);
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, None);
-        add(root, id::QUIT, "Quit Notch", false);
+        add(root, id::QUIT, "Quit Synorama", false);
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let _ = SetForegroundWindow(main);
@@ -1943,7 +1943,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let wanted = a.config.fade > 0 || a.config.blur || !a.config.colour.is_empty();
                     if wanted && (found == 0 || error != 0) {
                         config::log(&format!("see-through taskbar: {found} found, error {error:#x}"));
-                        a.balloon("This version of Windows does not let Notch change the taskbar background.");
+                        a.balloon("This version of Windows does not let Synorama change the taskbar background.");
                     }
                 }
                 COPY => {
@@ -2084,7 +2084,7 @@ fn icon(size: i32) -> Result<HICON> {
 }
 
 fn create(class: PCWSTR, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
-    unsafe { CreateWindowExW(ex, class, w!("Notch"), WS_POPUP, x, y, w, h, None, None, None, None) }
+    unsafe { CreateWindowExW(ex, class, w!("Synorama"), WS_POPUP, x, y, w, h, None, None, None, None) }
 }
 
 /// Saves a picture of the island and each widget, for checking without a screen capture.
@@ -2233,10 +2233,10 @@ fn run() -> Result<()> {
             return snapshot(&folder);
         }
 
-        let _mutex = CreateMutexW(None, true, w!("Local\\NotchRust"))?;
+        let _mutex = CreateMutexW(None, true, w!("Local\\SynoramaRust"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if first.is_none() {
-                if let Ok(running) = FindWindowW(w!("NotchMain"), None) {
+                if let Ok(running) = FindWindowW(w!("SynoramaMain"), None) {
                     let mut process = 0;
                     GetWindowThreadProcessId(running, Some(&mut process));
                     let _ = AllowSetForegroundWindow(process);
@@ -2247,10 +2247,10 @@ fn run() -> Result<()> {
         }
         audio::start();
 
-        register(w!("NotchMain"), Some(main_proc));
-        register(w!("NotchIsland"), Some(island_proc));
-        register(w!("NotchWidget"), Some(widget_proc));
-        register(w!("NotchWallpaper"), Some(wallpaper::procedure));
+        register(w!("SynoramaMain"), Some(main_proc));
+        register(w!("SynoramaIsland"), Some(island_proc));
+        register(w!("SynoramaWidget"), Some(widget_proc));
+        register(w!("SynoramaWallpaper"), Some(wallpaper::procedure));
         notes::register();
         town::register();
         connect::register();
@@ -2262,10 +2262,10 @@ fn run() -> Result<()> {
         let config = Config::load(screen.0, scale);
         let px = |v: f32| (v * scale).round() as i32;
 
-        let main = create(w!("NotchMain"), WS_EX_TOOLWINDOW, 0, 0, 0, 0)?;
+        let main = create(w!("SynoramaMain"), WS_EX_TOOLWINDOW, 0, 0, 0, 0)?;
         let (iw, ih) = (px(island::WIDTH), px(island::HEIGHT));
         let island_hwnd = create(
-            w!("NotchIsland"),
+            w!("SynoramaIsland"),
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             (screen.0 - iw) / 2,
             work_area(screen).top,
@@ -2285,7 +2285,7 @@ fn run() -> Result<()> {
             // Saved positions are for the card; the window starts a margin further out.
             let margin = px(widgets::MARGIN);
             let (x, y, w, h) = (x - margin, y - margin, w + 2 * margin, h + 2 * margin);
-            let hwnd = create(w!("NotchWidget"), WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, x, y, w, h)?;
+            let hwnd = create(w!("SynoramaWidget"), WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, x, y, w, h)?;
             // Owned by the desktop, so "Show desktop" does not hide them.
             if let Some(p) = progman {
                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, p.0 as isize);
@@ -2302,7 +2302,7 @@ fn run() -> Result<()> {
             hIcon: icon(GetSystemMetrics(SM_CXSMICON))?,
             ..Default::default()
         };
-        for (slot, c) in tray.szTip.iter_mut().zip("Notch".encode_utf16()) {
+        for (slot, c) in tray.szTip.iter_mut().zip("Synorama".encode_utf16()) {
             *slot = c;
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &tray);

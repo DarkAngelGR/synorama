@@ -1,4 +1,6 @@
-# Notch
+# Synorama
+
+The name joins the Greek *syn* (together) and *orama* (view): everything in one view.
 
 A small Windows 11 app, written in native Rust, that adds an island at the top of the screen and looks after the desktop around it.
 
@@ -19,10 +21,10 @@ cd app
 cargo build --release
 ```
 
-The result is `app/target/release/notch.exe`. Settings are kept in `%APPDATA%\Notch`.
+The result is `app/target/release/synorama.exe`. Settings are kept in `%APPDATA%\Synorama`.
 
 ## See-through taskbar
 
-Windows has no setting for this, so when it is turned on Explorer loads a small helper (`app/clear`) through Windows' interface for developer tools. It changes only the taskbar's background and puts it back when Notch closes. It has not been tested with anti-cheat software.
+Windows has no setting for this, so when it is turned on Explorer loads a small helper (`app/clear`) through Windows' interface for developer tools. It changes only the taskbar's background and puts it back when Synorama closes. It has not been tested with anti-cheat software.
 
 [DESIGN.md](DESIGN.md) explains how the parts fit together.

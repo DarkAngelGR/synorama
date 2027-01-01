@@ -1,4 +1,4 @@
-# Notch (native Rust) - design
+# Synorama (native Rust) - design
 
 **Why:** an island, desktop widgets and live wallpapers without running a stranger's program.
 
@@ -9,11 +9,11 @@ Native Rust was chosen.
 - Island: clock, current song with controls, volume, CPU and memory. Hides during full screen.
 - Widgets: clock and calendar, now playing, system, quick notes. Draggable, each can be turned off.
 - Live wallpapers: built-in animations plus the user's own video. Paused when covered or full screen.
-- Wallpaper Engine: lists the installed wallpapers from Steam's folders. Videos are played by Notch itself; the rest
-  are handed to Wallpaper Engine with its documented `-control` commands. Notch's own wallpaper is off meanwhile.
+- Wallpaper Engine: lists the installed wallpapers from Steam's folders. Videos are played by Synorama itself; the rest
+  are handed to Wallpaper Engine with its documented `-control` commands. Synorama's own wallpaper is off meanwhile.
 - Taskbar page: position, alignment, icon size, grouping, search, clock seconds, task view, End task, auto-hide and
   see-through. What was there before is remembered, and Undo puts it back.
-- Settings window (from the tray menu, or by starting Notch again).
+- Settings window (from the tray menu, or by starting Synorama again).
 - Media page: downloads, requests and upcoming releases from Radarr and Sonarr.
 - Two shortcuts: open the island, open clipboard history and paste from it. Registered with Windows, never
   a keyboard hook, and released during games and full screen.
@@ -23,7 +23,7 @@ Native Rust was chosen.
 and sent only to the typed address, redirects are never followed), no admin rights to run, no injection into other programs,
 with one exception the user asked for: the see-through taskbar. When it is on, Explorer loads a small helper (`app/clear`)
 through Windows' own interface for developer tools (xamlOM.h). It changes the opacity, colour and blur of the taskbar's background and
-nothing else, puts it back when Notch ends or crashes, and is never loaded while the option is off. Games are not touched.
+nothing else, puts it back when Synorama ends or crashes, and is never loaded while the option is off. Games are not touched.
 
 **Layout:** `app/src` - `main.rs` (windows, tray, timers), `draw.rs` (Direct2D), `system.rs`
 (volume, stats, media, full screen), `island.rs`, `widgets.rs`, `wallpaper.rs`, `config.rs`,

@@ -36,7 +36,7 @@ pub fn register() {
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: brush,
-            lpszClassName: w!("NotchNotes"),
+            lpszClassName: w!("SynoramaNotes"),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -51,7 +51,7 @@ pub fn open() {
         }
         let Ok(window) = CreateWindowExW(
             WS_EX_TOPMOST,
-            w!("NotchNotes"),
+            w!("SynoramaNotes"),
             w!("Notes  ·  start a line with - [ ] for a checkbox"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
@@ -91,7 +91,7 @@ pub fn flush() {
         if !ok {
             let _ = SetWindowTextW(h, w!("Notes  ·  COULD NOT SAVE - copy your text somewhere safe"));
         }
-        if let Ok(main) = FindWindowW(w!("NotchMain"), None) {
+        if let Ok(main) = FindWindowW(w!("SynoramaMain"), None) {
             let _ = PostMessageW(Some(main), crate::WM_NOTES_SAVED, WPARAM(0), LPARAM(0));
         }
     }

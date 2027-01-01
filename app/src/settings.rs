@@ -271,7 +271,7 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
     p.gradient(all, 20.0, rgba(0x232328, 1.0), rgba(0x151518, 1.0));
     p.outline(Rect::new(0.5, 0.5, W - 1.0, H - 1.0), 20.0, rgba(0xffffff, 0.13));
     p.round(Rect::new(X - 13.0, 1.0, 1.0, H - 2.0), 0.0, rgba(0xffffff, 0.07));
-    p.text("Notch", Rect::new(24.0, 16.0, 130.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
+    p.text("Synorama", Rect::new(24.0, 16.0, 130.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
     let browser = view.browser.as_ref().filter(|_| view.section == WALLPAPER);
     let (title, indent) = if browser.is_some() { ("Wallpaper Engine", 32.0) } else { (SECTIONS[view.section].0, 2.0) };
     p.text(title, Rect::new(X + indent, 16.0, 300.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
@@ -425,7 +425,7 @@ pub fn register(icon: HICON) {
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hIcon: icon,
-            lpszClassName: w!("NotchSettings"),
+            lpszClassName: w!("SynoramaSettings"),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -447,7 +447,7 @@ pub fn open() {
         let px = |v: f32| (v * scale).round() as i32;
         let (w, h) = (px(W + 2.0 * MARGIN), px(H + 2.0 * MARGIN));
         let (x, y) = ((screen.0 - w) / 2, (screen.1 - h) / 2);
-        let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("NotchSettings"), w!("Notch settings"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, x, y, w, h, None, None, None, None) else { return };
+        let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("SynoramaSettings"), w!("Synorama settings"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, x, y, w, h, None, None, None, None) else { return };
         let made = with_app(|a| {
             let surface = Surface::new(&a.f, w, h, scale).ok()?;
             a.settings = Some(Window { hwnd, surface, view: View { stills: stills(&a.f, scale), ..Default::default() } });

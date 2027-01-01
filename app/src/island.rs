@@ -447,7 +447,7 @@ impl Island {
         let on_clock_page = !media.has_song() && self.page == Page::Home;
         let left = if self.keys {
             "Esc to close".to_string()
-        } else if on_clock_page { "Notch".to_string() } else { format!("{} {} {}  ·  {time}", &weekday[..3], now.wDay, &month[..3]) };
+        } else if on_clock_page { "Synorama".to_string() } else { format!("{} {} {}  ·  {time}", &weekday[..3], now.wDay, &month[..3]) };
         p.text(&left, Rect::new(LEFT + 22.0, footer, 102.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
         let right = if self.keys { self.hint(media, extras).to_string() } else { format!("CPU {}%  ·  RAM {}%", stats.cpu, stats.memory) };
         p.text(&right, Rect::new(LEFT + 272.0, footer, 110.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);

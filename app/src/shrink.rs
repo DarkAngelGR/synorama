@@ -44,7 +44,7 @@ pub fn place(video: &Path, screen: (i32, i32)) -> Option<PathBuf> {
 }
 
 fn folder() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Notch");
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Synorama");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -196,7 +196,7 @@ mod tests {
     fn live_shrink() {
         let from = Path::new(r"C:\Windows\SystemApps\Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy\media\oobe-intro.mp4");
         for (w, h) in [(1920, 1080), (2560, 1440)] {
-            let to = std::env::temp_dir().join(format!("notch-test-{w}.mp4"));
+            let to = std::env::temp_dir().join(format!("synorama-test-{w}.mp4"));
             let began = std::time::Instant::now();
             assert_eq!(make(from, &to, (w, h)).unwrap(), Outcome::Made);
             println!("{} bytes in {:?}", std::fs::metadata(&to).unwrap().len(), began.elapsed());

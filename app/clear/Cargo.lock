@@ -3,14 +3,6 @@
 version = 4
 
 [[package]]
-name = "notch_clear"
-version = "1.0.0"
-dependencies = [
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -37,6 +29,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "synorama_clear"
+version = "1.0.0"
+dependencies = [
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

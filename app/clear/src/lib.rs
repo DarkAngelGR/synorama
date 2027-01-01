@@ -1,7 +1,7 @@
-//! The part of Notch that Explorer loads when the see-through taskbar is turned on.
+//! The part of Synorama that Explorer loads when the see-through taskbar is turned on.
 //! It uses the interface Visual Studio uses to look at a running program's layout (xamlOM.h),
 //! finds the taskbar's background and changes its colour, blur and strength. Nothing else is touched.
-//! When Notch ends, for whatever reason, the background is put back.
+//! When Synorama ends, for whatever reason, the background is put back.
 #![allow(non_snake_case)]
 
 use std::collections::{HashMap, HashSet};
@@ -161,7 +161,7 @@ unsafe trait IXamlCompositionBrushBase: IUnknown {
     unsafe fn SetFallbackColor(&self, value: Color) -> HRESULT;
 }
 
-/// What Notch wants the background to look like.
+/// What Synorama wants the background to look like.
 #[derive(Clone, Copy)]
 struct Look {
     solid: f64,
@@ -348,7 +348,7 @@ impl<T> Sent<T> {
     }
 }
 
-/// Sleeps until Notch wants something else, a new taskbar appears, or Notch is gone.
+/// Sleeps until Synorama wants something else, a new taskbar appears, or Synorama is gone.
 unsafe fn work(tree: IVisualTreeService, layout: IXamlDiagnostics) -> Option<()> {
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     let state = open_state()?;

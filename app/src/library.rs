@@ -43,7 +43,7 @@ fn taken(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 /// Encrypts a key so that only this Windows account can read it.
 pub fn seal(key: &str) -> Option<String> {
     let (mut bytes, mut out) = (key.as_bytes().to_vec(), CRYPT_INTEGER_BLOB::default());
-    unsafe { CryptProtectData(&blob(&mut bytes), w!("Notch"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()? };
+    unsafe { CryptProtectData(&blob(&mut bytes), w!("Synorama"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()? };
     Some(taken(out).iter().map(|b| format!("{b:02x}")).collect())
 }
 

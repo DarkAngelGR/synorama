@@ -1,12 +1,12 @@
-// What Notch and its helper inside Explorer share. Included by both.
+// What Synorama and its helper inside Explorer share. Included by both.
 // The number at the end changes whenever their agreement does, because an old helper stays
 // in Explorer until the next sign-in.
-pub const STATE: PCWSTR = w!("Local\\NotchClearState5");
-pub const CHANGED: PCWSTR = w!("Local\\NotchClearChanged5");
+pub const STATE: PCWSTR = w!("Local\\SynoramaClearState1");
+pub const CHANGED: PCWSTR = w!("Local\\SynoramaClearChanged1");
 /// Exists once the helper is in place.
-pub const READY: PCWSTR = w!("Local\\NotchClearReady5");
-/// Held by Notch for as long as it runs. Windows lets go of it even after a crash.
-pub const ALIVE: PCWSTR = w!("Local\\NotchClearAlive5");
+pub const READY: PCWSTR = w!("Local\\SynoramaClearReady1");
+/// Held by Synorama for as long as it runs. Windows lets go of it even after a crash.
+pub const ALIVE: PCWSTR = w!("Local\\SynoramaClearAlive1");
 pub const CLASS: GUID = GUID::from_u128(0x6f0c1c52_6a0e_4b0b_9a53_6e1f7c2b8d41);
 
 pub const NO_COLOUR: u32 = u32::MAX;

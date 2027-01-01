@@ -83,7 +83,7 @@ fn tell() {
     }
 }
 
-/// What things were before Notch first touched them: "TaskbarAl=-;hide=0". "-" means not set.
+/// What things were before Synorama first touched them: "TaskbarAl=-;hide=0". "-" means not set.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Before(pub String);
 
@@ -133,7 +133,7 @@ fn hide(on: bool) {
 include!("../clear/src/shared.rs");
 
 /// The part that Explorer loads. It is unpacked only when the option is turned on.
-const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clear/release/notch_clear.dll"));
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clear/release/synorama_clear.dll"));
 
 struct Link {
     state: &'static State,
@@ -185,7 +185,7 @@ pub fn background(look: Option<Look>) -> bool {
     }
     let link = LINK.get_or_init(|| unsafe {
         let state = open_state()?;
-        // Held until Notch ends, which is how the helper notices. It may be letting go of the last one.
+        // Held until Synorama ends, which is how the helper notices. It may be letting go of the last one.
         let alive = CreateMutexW(None, true, ALIVE).ok()?;
         WaitForSingleObject(alive, 1000);
         state.solid.store(100, Relaxed);
@@ -221,7 +221,7 @@ fn unpack() -> std::io::Result<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let mut hash = std::hash::DefaultHasher::new();
     HELPER.hash(&mut hash);
-    let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Notch");
+    let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Synorama");
     std::fs::create_dir_all(&folder)?;
     let file = folder.join(format!("taskbar-{:016x}.dll", hash.finish()));
     for old in std::fs::read_dir(&folder)?.flatten().map(|e| e.path()) {
@@ -269,7 +269,7 @@ pub fn load_helper() -> Result<()> {
     }
 }
 
-/// Puts back everything Notch changed. Written out in full, because Explorer does not always
+/// Puts back everything Synorama changed. Written out in full, because Explorer does not always
 /// notice when a setting disappears.
 pub fn restore(before: &mut Before) {
     for (i, s) in SETTINGS.iter().enumerate() {

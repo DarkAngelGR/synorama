@@ -1,4 +1,4 @@
-﻿//! Settings and notes, stored as plain text in %APPDATA%\Notch.
+﻿//! Settings and notes, stored as plain text in %APPDATA%\Synorama.
 use crate::keys::{self, Key};
 use crate::library::{self, Server};
 use std::{fs, path::PathBuf};
@@ -12,7 +12,7 @@ pub struct Config {
     pub video: String,
     /// The project Wallpaper Engine was last asked to show.
     pub engine: String,
-    /// How see-through the taskbar is, and what its settings were before Notch.
+    /// How see-through the taskbar is, and what its settings were before Synorama.
     pub fade: usize,
     /// Blurs what is behind the taskbar, and gives it a colour: "", "accent" or "RRGGBB".
     pub blur: bool,
@@ -45,7 +45,7 @@ pub struct Config {
 
 pub fn folder() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
-    let dir = base.join("Notch");
+    let dir = base.join("Synorama");
     let _ = fs::create_dir_all(&dir);
     dir
 }

@@ -628,7 +628,7 @@ mod tests {
                 out.extend(v.to_le_bytes());
             }
             out.extend(picture(&s).iter().flat_map(|p| p.to_le_bytes()));
-            std::fs::write(std::env::temp_dir().join(format!("notch-scene{choice}.bmp")), out).unwrap();
+            std::fs::write(std::env::temp_dir().join(format!("synorama-scene{choice}.bmp")), out).unwrap();
         }
     }
 }

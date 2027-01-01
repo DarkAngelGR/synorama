@@ -1,6 +1,7 @@
 //! Notch: island, desktop widgets and live wallpaper. No network, no admin, no injection.
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod config;
 mod draw;
 mod island;
@@ -119,6 +120,8 @@ impl App {
                 let _ = ShowWindow(self.island_hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
         }
+        // Listen to the speakers only while the bars are on screen.
+        audio::listen(!full && self.media.playing);
         // Do nothing else while a game or video covers the screen.
         if full {
             return;
@@ -132,7 +135,7 @@ impl App {
             // Only run the fast timer while there is something moving to show.
             unsafe {
                 if self.media.playing {
-                    SetTimer(Some(self.main), DANCE, 80, None);
+                    SetTimer(Some(self.main), DANCE, 33, None);
                 } else {
                     let _ = KillTimer(Some(self.main), DANCE);
                 }
@@ -180,6 +183,40 @@ impl App {
             }
         }
         self.paint_widgets();
+    }
+
+    /// Moves a widget to a free space if it would sit on top of another one.
+    fn avoid_overlap(&mut self, kind: usize) {
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let card = |k: usize, (x, y): (i32, i32)| (x, y, x + px(widgets::SIZES[k].0), y + px(widgets::SIZES[k].1));
+        let others: Vec<_> = (0..self.widgets.len())
+            .filter(|&k| k != kind && self.config.widget_on[k])
+            .map(|k| card(k, self.config.widget_pos[k]))
+            .collect();
+        let free = |pos: (i32, i32)| {
+            let a = card(kind, pos);
+            a.0 >= 0 && a.1 >= 0 && a.2 <= self.screen.0 && a.3 <= self.screen.1
+                && others.iter().all(|b| a.2 <= b.0 || a.0 >= b.2 || a.3 <= b.1 || a.1 >= b.3)
+        };
+        let now = self.config.widget_pos[kind];
+        if free(now) {
+            return;
+        }
+        // Try under and beside the other widgets, nearest to where it was.
+        let gap = px(16.0);
+        let (w, h) = (px(widgets::SIZES[kind].0), px(widgets::SIZES[kind].1));
+        let spot = others
+            .iter()
+            .flat_map(|b| [(b.0, b.3 + gap), (b.0, b.1 - h - gap), (b.0 - w - gap, b.1), (b.2 + gap, b.1)])
+            .filter(|&pos| free(pos))
+            .min_by_key(|&(x, y)| (x - now.0).abs() + (y - now.1).abs());
+        if let Some(pos) = spot {
+            self.config.widget_pos[kind] = pos;
+            let margin = px(widgets::MARGIN);
+            unsafe {
+                let _ = SetWindowPos(self.widgets[kind].hwnd, None, pos.0 - margin, pos.1 - margin, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
     }
 
     fn widget_of(&self, hwnd: HWND) -> Option<usize> {
@@ -509,6 +546,9 @@ fn menu(main: HWND) {
             with_app(|a| {
                 let k = chosen - 200;
                 a.config.widget_on[k] = !a.config.widget_on[k];
+                if a.config.widget_on[k] {
+                    a.avoid_overlap(k);
+                }
                 a.config.save();
                 a.show_widgets();
             });
@@ -654,6 +694,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        audio::start();
 
         register(w!("NotchMain"), Some(main_proc));
         register(w!("NotchIsland"), Some(island_proc));
@@ -703,7 +744,16 @@ fn run() -> Result<()> {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            // icon.png is built into the program; fall back to the plain icon if it fails.
+            hIcon: CreateIconFromResourceEx(
+                include_bytes!("../icon.png"),
+                true,
+                0x0003_0000,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))?,
             ..Default::default()
         };
         for (slot, c) in tray.szTip.iter_mut().zip("Notch".encode_utf16()) {
@@ -738,6 +788,12 @@ fn run() -> Result<()> {
         app.island.settle(&app.media);
         app.paint_island();
         let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
+        for kind in 0..app.widgets.len() {
+            if app.config.widget_on[kind] {
+                app.avoid_overlap(kind);
+            }
+        }
+        app.config.save();
         app.show_widgets();
         app.apply_wallpaper();
         SetTimer(Some(main), TICK, 500, None);

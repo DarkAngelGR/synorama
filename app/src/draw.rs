@@ -224,13 +224,11 @@ impl Painter<'_> {
         self.round(Rect { w, ..r }, r.h / 2.0, color);
     }
 
-    /// Little bars that dance while music plays.
-    pub fn equalizer(&self, x: f32, middle: f32, height: f32, seconds: f32, moving: bool, color: D2D1_COLOR_F) {
-        for i in 0..4 {
-            let k = i as f32;
-            let wave = (seconds * (7.0 + k * 1.7) + k * 2.1).sin() * 0.5 + (seconds * (4.3 + k) + k).sin() * 0.5;
-            let h = if moving { (height * (0.6 + 0.4 * wave)).max(3.0) } else { 3.0 };
-            self.round(Rect::new(x + k * 5.0, middle - h / 2.0, 3.0, h), 1.5, color);
+    /// One bar per sound band, bass on the left.
+    pub fn equalizer(&self, x: f32, middle: f32, height: f32, levels: [f32; 4], color: D2D1_COLOR_F) {
+        for (i, level) in levels.into_iter().enumerate() {
+            let h = 3.0 + (height - 3.0) * level.clamp(0.0, 1.0);
+            self.round(Rect::new(x + i as f32 * 5.0, middle - h / 2.0, 3.0, h), 1.5, color);
         }
     }
 

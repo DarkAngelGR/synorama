@@ -1,4 +1,5 @@
 //! The island at the top of the screen. Coordinates are device independent pixels.
+use crate::audio;
 use crate::draw::*;
 use crate::system::{self, Media, Stats};
 use windows::Win32::Foundation::SYSTEMTIME;
@@ -137,7 +138,7 @@ impl Island {
                 p.art(media.art.as_ref(), Rect::new(LEFT + 20.0, 20.0, 66.0, 66.0), 14.0);
                 p.text(&media.title, Rect::new(LEFT + 100.0, 28.0, 238.0, 24.0), 15.0, true, white, Align::Left, TEXT, false);
                 p.text(&media.artist, Rect::new(LEFT + 100.0, 52.0, 238.0, 20.0), 12.5, false, soft, Align::Left, TEXT, false);
-                p.equalizer(LEFT + 354.0, 40.0, 20.0, seconds, media.playing, accent);
+                p.equalizer(LEFT + 354.0, 40.0, 24.0, audio::levels(), accent);
                 if media.length > 0.0 {
                     let at = media.position();
                     p.text(&clock_time(at), Rect::new(LEFT + 20.0, 94.0, 44.0, 18.0), 10.5, false, soft, Align::Left, TEXT, false);
@@ -191,7 +192,7 @@ impl Island {
             let middle = body.y + body.h / 2.0;
             p.art(media.art.as_ref(), Rect::new(body.x + 6.0, middle - 12.0, 24.0, 24.0), 12.0);
             p.text(&media.title, Rect::new(body.x + 40.0, body.y, body.w - 78.0, body.h), 12.0, true, white, Align::Left, TEXT, false);
-            p.equalizer(body.x + body.w - 32.0, middle, 16.0, seconds, true, accent);
+            p.equalizer(body.x + body.w - 32.0, middle, 20.0, audio::levels(), accent);
         } else if !self.open {
             p.text(&time, body, 13.5, true, white, Align::Center, TEXT, false);
         }

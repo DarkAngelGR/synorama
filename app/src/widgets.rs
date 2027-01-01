@@ -142,13 +142,13 @@ fn system_rings(p: &Painter, stats: &Stats) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, notes: &str, seconds: f32) {
+pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, notes: &str, _seconds: f32) {
     let (w, h) = SIZES[kind];
     p.offset(MARGIN, MARGIN);
     card(p, w, h);
     match kind {
         0 => calendar(p, now),
-        1 => now_playing(p, media, seconds),
+        1 => now_playing(p, media, _seconds),
         2 => system_rings(p, stats),
         _ => {
             let yellow = rgba(0xffd60a, 1.0);

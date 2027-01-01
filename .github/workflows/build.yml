@@ -1,5 +1,5 @@
-# Tests every change. A version tag (v1.2.3) also builds the download and publishes it, so what
-# people get is made here from the code they can read, not on somebody's PC.
+# Tests and builds every change. For a version tag (v1.2.3) GitHub also signs a note that the file
+# was made here, from the code people can read. app/publish.ps1 then puts that file on the release page.
 name: build
 on:
   push:
@@ -34,23 +34,3 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: app/target/download/synorama.exe
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, program]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: synorama
-          path: download
-      - run: |
-          grep -qx "version = \"${TAG#v}\"" app/Cargo.toml
-          (cd download && sha256sum -c synorama.exe.sha256)
-          { cat RELEASE.md; printf '\nSHA-256 of `synorama.exe`:\n`%s`\n' "$(cut -d' ' -f1 download/synorama.exe.sha256)"; } > notes.md
-          gh release create "$TAG" download/synorama.exe download/synorama.exe.sha256 --title "Synorama ${TAG#v}" --notes-file notes.md --verify-tag

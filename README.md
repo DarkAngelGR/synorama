@@ -47,7 +47,7 @@ cd app
 cargo build --release
 ```
 
-The result is `app/target/release/synorama.exe`. Settings are kept in `%APPDATA%\Synorama`. `release.ps1` makes the download; GitHub runs it for every version tag. `synorama.exe --pictures <folder>` draws the pictures above.
+The result is `app/target/release/synorama.exe`. Settings are kept in `%APPDATA%\Synorama`. `release.ps1` makes the download; GitHub runs it for every version tag, and `publish.ps1` puts the result on the release page. `synorama.exe --pictures <folder>` draws the pictures above.
 
 ## See-through taskbar
 

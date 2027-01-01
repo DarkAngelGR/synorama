@@ -156,7 +156,7 @@ impl Wallpaper {
                 let Ok(rt) = target.cast::<ID2D1RenderTarget>() else { return };
                 let size = rt.GetSize();
                 rt.BeginDraw();
-                let painter = Painter { rt: rt.clone(), f };
+                let painter = Painter { rt: rt.clone(), f, opacity: 1.0.into() };
                 match kind {
                     1 => waves(&painter, size.width, size.height, *time),
                     2 => aurora(&painter, size.width, size.height, *time),

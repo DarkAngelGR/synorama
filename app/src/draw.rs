@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub const TEXT: &str = "Segoe UI Variable Text";
 pub const ICONS: &str = "Segoe Fluent Icons";
@@ -72,10 +72,13 @@ pub enum Align {
 pub struct Painter<'a> {
     pub rt: ID2D1RenderTarget,
     pub f: &'a Factories,
+    /// Multiplies every colour, for fading content in.
+    pub opacity: std::cell::Cell<f32>,
 }
 
 impl Painter<'_> {
     fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
+        let c = D2D1_COLOR_F { a: c.a * self.opacity.get(), ..c };
         unsafe { self.rt.CreateSolidColorBrush(&c, None).ok() }
     }
 
@@ -145,15 +148,107 @@ impl Painter<'_> {
         }
     }
 
-    /// Album art with a placeholder behind it.
-    pub fn art(&self, art: Option<&IWICBitmapSource>, r: Rect) {
-        self.round(r, 8.0, rgba(0x2c2c2e, 1.0));
-        if let Some(source) = art {
-            unsafe {
-                if let Ok(bitmap) = self.rt.CreateBitmapFromWicBitmap(source, None) {
-                    self.rt.DrawBitmap(&bitmap, Some(&r.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-                }
+    /// Moves the origin, so a card can be drawn with room around it for its shadow.
+    pub fn offset(&self, x: f32, y: f32) {
+        unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };
+    }
+
+    /// A soft shadow made of stacked, faint rounded rectangles.
+    pub fn shadow(&self, r: Rect, radius: f32, spread: i32) {
+        for i in (1..=spread).rev() {
+            let g = i as f32;
+            let grown = Rect::new(r.x - g, r.y - g + 3.0, r.w + g * 2.0, r.h + g * 2.0);
+            self.round(grown, radius + g, rgba(0x000000, 0.022));
+        }
+    }
+
+    /// A rounded rectangle shaded from top to bottom.
+    pub fn gradient(&self, r: Rect, radius: f32, top: D2D1_COLOR_F, bottom: D2D1_COLOR_F) {
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom }];
+        unsafe {
+            let Ok(list) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: r.x, Y: r.y },
+                endPoint: Vector2 { X: r.x, Y: r.y + r.h },
+            };
+            if let Ok(brush) = self.rt.CreateLinearGradientBrush(&line, None, &list) {
+                brush.SetOpacity(self.opacity.get());
+                let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+                self.rt.FillRoundedRectangle(&rr, &brush);
             }
+        }
+    }
+
+    /// A ring gauge, filled clockwise from the top.
+    pub fn ring(&self, x: f32, y: f32, radius: f32, width: f32, fraction: f32, color: D2D1_COLOR_F) {
+        let point = |turn: f32| {
+            let a = (turn - 0.25) * std::f32::consts::TAU;
+            Vector2 { X: x + radius * a.cos(), Y: y + radius * a.sin() }
+        };
+        let fraction = fraction.clamp(0.01, 0.999);
+        unsafe {
+            if let Some(track) = self.brush(rgba(0xffffff, 0.10)) {
+                let e = D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: radius, radiusY: radius };
+                self.rt.DrawEllipse(&e, &track, width, None);
+            }
+            let Ok(path) = self.f.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(point(0.0), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: point(fraction),
+                size: D2D_SIZE_F { width: radius, height: radius },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if fraction > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_err() {
+                return;
+            }
+            let caps = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                miterLimit: 1.0,
+                ..Default::default()
+            };
+            if let (Ok(style), Some(brush)) = (self.f.d2d.CreateStrokeStyle(&caps, None), self.brush(color)) {
+                self.rt.DrawGeometry(&path, &brush, width, &style);
+            }
+        }
+    }
+
+    /// A progress or level bar.
+    pub fn bar(&self, r: Rect, fraction: f32, color: D2D1_COLOR_F) {
+        self.round(r, r.h / 2.0, rgba(0xffffff, 0.14));
+        let w = (r.w * fraction.clamp(0.0, 1.0)).max(r.h);
+        self.round(Rect { w, ..r }, r.h / 2.0, color);
+    }
+
+    /// Little bars that dance while music plays.
+    pub fn equalizer(&self, x: f32, middle: f32, height: f32, seconds: f32, moving: bool, color: D2D1_COLOR_F) {
+        for i in 0..4 {
+            let k = i as f32;
+            let wave = (seconds * (7.0 + k * 1.7) + k * 2.1).sin() * 0.5 + (seconds * (4.3 + k) + k).sin() * 0.5;
+            let h = if moving { (height * (0.6 + 0.4 * wave)).max(3.0) } else { 3.0 };
+            self.round(Rect::new(x + k * 5.0, middle - h / 2.0, 3.0, h), 1.5, color);
+        }
+    }
+
+    /// Album art with rounded corners, or a placeholder.
+    pub fn art(&self, art: Option<&IWICBitmapSource>, r: Rect, radius: f32) {
+        self.round(r, radius, rgba(0x2c2c2e, 1.0));
+        let Some(source) = art else {
+            self.text("\u{E8D6}", r, r.w * 0.4, false, rgba(0x8e8e93, 1.0), Align::Center, ICONS, false);
+            return;
+        };
+        unsafe {
+            let Ok(bitmap) = self.rt.CreateBitmapFromWicBitmap(source, None) else { return };
+            let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, None, None) else { return };
+            let size = bitmap.GetSize();
+            brush.SetTransform(&Matrix3x2 { M11: r.w / size.width, M12: 0.0, M21: 0.0, M22: r.h / size.height, M31: r.x, M32: r.y });
+            brush.SetOpacity(self.opacity.get());
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            self.rt.FillRoundedRectangle(&rr, &brush);
         }
     }
 }
@@ -206,7 +301,7 @@ impl Surface {
             rt.BeginDraw();
             rt.Clear(Some(&rgba(0, 0.0)));
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            draw(&Painter { rt: rt.clone(), f });
+            draw(&Painter { rt: rt.clone(), f, opacity: 1.0.into() });
             if let Err(e) = rt.EndDraw(None, None) {
                 crate::config::log(&format!("draw failed: {e}"));
             }

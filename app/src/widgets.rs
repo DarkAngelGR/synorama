@@ -1,13 +1,15 @@
 //! Desktop widgets: calendar, now playing, system and notes.
+//! Coordinates are relative to the card; the window is larger by MARGIN for the shadow.
 use crate::draw::*;
-use crate::island::{DAYS, MONTHS};
+use crate::island::{clock_time, DAYS, MONTHS};
 use crate::system::{Media, Stats};
 use windows::Win32::Foundation::SYSTEMTIME;
 
 pub const NAMES: [&str; 4] = ["Clock and calendar", "Now playing", "System", "Quick notes"];
-pub const SIZES: [(f32, f32); 4] = [(260.0, 294.0), (260.0, 112.0), (260.0, 124.0), (260.0, 170.0)];
+pub const SIZES: [(f32, f32); 4] = [(260.0, 304.0), (260.0, 152.0), (260.0, 138.0), (260.0, 170.0)];
+pub const MARGIN: f32 = 14.0;
 
-const GREY: u32 = 0x98989f;
+const GREY: u32 = 0x8e8e93;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
@@ -17,14 +19,17 @@ pub enum Hit {
     Notes,
 }
 
+const CONTROLS: [(Hit, f32); 3] = [(Hit::Previous, 60.0), (Hit::Play, 112.0), (Hit::Next, 164.0)];
+
+fn control(left: f32) -> Rect {
+    Rect::new(left, 106.0, 36.0, 36.0)
+}
+
 pub fn hit(kind: usize, x: f32, y: f32) -> Option<Hit> {
     match kind {
-        1 => [(Hit::Previous, 72.0), (Hit::Play, 114.0), (Hit::Next, 156.0)]
-            .into_iter()
-            .find(|(_, left)| Rect::new(*left, 72.0, 32.0, 30.0).contains(x, y))
-            .map(|(h, _)| h),
+        1 => CONTROLS.into_iter().find(|(_, left)| control(*left).contains(x, y)).map(|(h, _)| h),
         // The title bar of the notes widget stays free for dragging.
-        3 if y > 36.0 => Some(Hit::Notes),
+        3 if y > 40.0 && y < SIZES[3].1 && x > 0.0 && x < SIZES[3].0 => Some(Hit::Notes),
         _ => None,
     }
 }
@@ -38,67 +43,123 @@ fn days_in(month: u16, year: u16) -> u16 {
     }
 }
 
-pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, notes: &str) {
-    let (w, h) = SIZES[kind];
+fn card(p: &Painter, w: f32, h: f32) {
+    let r = Rect::new(0.0, 0.0, w, h);
+    p.shadow(r, 24.0, MARGIN as i32 - 3);
+    p.gradient(r, 24.0, rgba(0x2a2a30, 0.90), rgba(0x121215, 0.93));
+    p.outline(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 24.0, rgba(0xffffff, 0.11));
+}
+
+fn calendar(p: &Painter, now: &SYSTEMTIME) {
     let white = rgba(0xffffff, 1.0);
     let grey = rgba(GREY, 1.0);
-    let accent = rgba(0x0a84ff, 1.0);
-    p.round(Rect::new(0.0, 0.0, w, h), 20.0, rgba(0x161618, 0.82));
-    p.outline(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 20.0, rgba(0xffffff, 0.12));
-    let label = |text: &str| p.text(text, Rect::new(18.0, 10.0, 220.0, 20.0), 11.0, true, grey, Align::Left, TEXT, false);
+    let red = rgba(0xff453a, 1.0);
+    let weekday = DAYS[now.wDayOfWeek as usize % 7].to_uppercase();
+    let month = MONTHS[(now.wMonth as usize + 11) % 12];
+    p.text(&weekday, Rect::new(20.0, 14.0, 130.0, 18.0), 11.0, true, red, Align::Left, TEXT, false);
+    p.text(&format!("{} {}", now.wDay, month), Rect::new(20.0, 32.0, 140.0, 24.0), 15.0, true, white, Align::Left, TEXT, false);
+    let time = format!("{:02}:{:02}", now.wHour, now.wMinute);
+    p.text(&time, Rect::new(110.0, 14.0, 130.0, 44.0), 32.0, true, white, Align::Right, TEXT, false);
 
+    let cell = 32.0;
+    let left = (260.0 - cell * 7.0) / 2.0;
+    for (i, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+        p.text(d, Rect::new(left + i as f32 * cell, 70.0, cell, 20.0), 10.5, true, grey, Align::Center, TEXT, false);
+    }
+    // Column (Monday = 0) of the first day of this month.
+    let today_column = (now.wDayOfWeek + 6) % 7;
+    let first = (today_column + 35 - (now.wDay - 1)) % 7;
+    let days = days_in(now.wMonth, now.wYear);
+    let (previous_month, previous_year) = if now.wMonth == 1 { (12, now.wYear - 1) } else { (now.wMonth - 1, now.wYear) };
+    let previous_days = days_in(previous_month, previous_year);
+    let rows = (first + days).div_ceil(7);
+    for slot in 0..rows * 7 {
+        let (col, row) = ((slot % 7) as f32, (slot / 7) as f32);
+        // Five-week months get roomier rows than six-week ones.
+        let r = Rect::new(left + col * cell, 94.0 + row * (196.0 / rows as f32), cell, 28.0);
+        let (number, color, today) = if slot < first {
+            (previous_days - first + slot + 1, rgba(0xffffff, 0.22), false)
+        } else if slot >= first + days {
+            (slot - first - days + 1, rgba(0xffffff, 0.22), false)
+        } else {
+            let day = slot - first + 1;
+            let weekend = slot % 7 >= 5;
+            (day, if weekend { grey } else { white }, day == now.wDay)
+        };
+        if today {
+            p.circle(r.x + cell / 2.0, r.y + 14.0, 14.0, red);
+        }
+        let color = if today { white } else { color };
+        p.text(&number.to_string(), r, 12.0, today, color, Align::Center, TEXT, false);
+    }
+}
+
+fn now_playing(p: &Painter, media: &Media, seconds: f32) {
+    let white = rgba(0xffffff, 1.0);
+    let grey = rgba(GREY, 1.0);
+    let (w, h) = SIZES[1];
+    if !media.has_song() {
+        p.text("\u{E8D6}", Rect::new(0.0, 30.0, w, 50.0), 28.0, false, grey, Align::Center, ICONS, false);
+        p.text("Nothing playing", Rect::new(0.0, h - 60.0, w, 24.0), 13.0, false, grey, Align::Center, TEXT, false);
+        return;
+    }
+    let accent = rgba(media.accent(), 1.0);
+    // A wash of the album colour across the top of the card.
+    p.gradient(Rect::new(0.0, 0.0, w, h), 24.0, rgba(media.accent(), 0.22), rgba(media.accent(), 0.0));
+    p.art(media.art.as_ref(), Rect::new(16.0, 16.0, 62.0, 62.0), 13.0);
+    p.text(&media.title, Rect::new(90.0, 24.0, 130.0, 24.0), 13.5, true, white, Align::Left, TEXT, false);
+    p.text(&media.artist, Rect::new(90.0, 47.0, 150.0, 20.0), 12.0, false, grey, Align::Left, TEXT, false);
+    p.equalizer(w - 34.0, 32.0, 14.0, seconds, media.playing, accent);
+    if media.length > 0.0 {
+        let at = media.position();
+        p.bar(Rect::new(18.0, 90.0, w - 36.0, 4.0), (at / media.length) as f32, accent);
+        p.text(&clock_time(at), Rect::new(18.0, 98.0, 40.0, 16.0), 10.0, false, grey, Align::Left, TEXT, false);
+        p.text(&clock_time(media.length), Rect::new(w - 58.0, 98.0, 40.0, 16.0), 10.0, false, grey, Align::Right, TEXT, false);
+    }
+    for (hit, left) in CONTROLS {
+        let r = control(left);
+        if hit == Hit::Play {
+            p.circle(r.x + 18.0, r.y + 18.0, 17.0, white);
+            let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
+            p.text(icon, r, 14.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
+        } else {
+            let icon = if hit == Hit::Previous { "\u{F8AC}" } else { "\u{F8AD}" };
+            p.text(icon, r, 15.0, false, white, Align::Center, ICONS, false);
+        }
+    }
+}
+
+fn system_rings(p: &Painter, stats: &Stats) {
+    let white = rgba(0xffffff, 1.0);
+    let grey = rgba(GREY, 1.0);
+    let used = format!("{:.1} GB", stats.used_gb);
+    let gauges = [(70.0, stats.cpu, "CPU", String::new(), 0x30d158), (190.0, stats.memory, "Memory", used, 0x0a84ff)];
+    for (x, percent, name, detail, color) in gauges {
+        p.ring(x, 56.0, 36.0, 8.0, percent as f32 / 100.0, rgba(color, 1.0));
+        p.text(&format!("{percent}%"), Rect::new(x - 34.0, 40.0, 68.0, 32.0), 16.0, true, white, Align::Center, TEXT, false);
+        let label = if detail.is_empty() { name.to_string() } else { format!("{name} · {detail}") };
+        p.text(&label, Rect::new(x - 60.0, 105.0, 120.0, 20.0), 11.0, false, grey, Align::Center, TEXT, false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, notes: &str, seconds: f32) {
+    let (w, h) = SIZES[kind];
+    p.offset(MARGIN, MARGIN);
+    card(p, w, h);
     match kind {
-        0 => {
-            let time = format!("{:02}:{:02}", now.wHour, now.wMinute);
-            p.text(&time, Rect::new(18.0, 10.0, 224.0, 52.0), 44.0, true, white, Align::Left, TEXT, false);
-            let date = format!("{}, {} {}", DAYS[now.wDayOfWeek as usize % 7], now.wDay, MONTHS[(now.wMonth as usize + 11) % 12]);
-            p.text(&date, Rect::new(20.0, 62.0, 224.0, 20.0), 13.0, false, grey, Align::Left, TEXT, false);
-            let cell = 32.0;
-            for (i, d) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
-                p.text(d, Rect::new(18.0 + i as f32 * cell, 94.0, cell, 20.0), 11.0, true, grey, Align::Center, TEXT, false);
-            }
-            // Column (Monday = 0) of the first day of this month.
-            let today_column = (now.wDayOfWeek + 6) % 7;
-            let first = (today_column + 35 - (now.wDay - 1)) % 7;
-            for day in 1..=days_in(now.wMonth, now.wYear) {
-                let slot = first + day - 1;
-                let (col, row) = ((slot % 7) as f32, (slot / 7) as f32);
-                let r = Rect::new(18.0 + col * cell, 116.0 + row * 28.0, cell, 26.0);
-                if day == now.wDay {
-                    p.circle(r.x + cell / 2.0, r.y + 13.0, 13.0, accent);
-                }
-                p.text(&day.to_string(), r, 12.0, day == now.wDay, white, Align::Center, TEXT, false);
-            }
-        }
-        1 => {
-            if media.has_song() {
-                p.art(media.art.as_ref(), Rect::new(16.0, 16.0, 46.0, 46.0));
-                p.text(&media.title, Rect::new(74.0, 18.0, 170.0, 22.0), 13.0, true, white, Align::Left, TEXT, false);
-                p.text(&media.artist, Rect::new(74.0, 40.0, 170.0, 18.0), 12.0, false, grey, Align::Left, TEXT, false);
-                let play = if media.playing { "\u{E769}" } else { "\u{E768}" };
-                for (icon, x) in [("\u{E892}", 72.0), (play, 114.0), ("\u{E893}", 156.0)] {
-                    p.text(icon, Rect::new(x, 72.0, 32.0, 30.0), 15.0, false, white, Align::Center, ICONS, false);
-                }
-            } else {
-                p.text("Nothing playing", Rect::new(0.0, 0.0, w, h), 13.0, false, grey, Align::Center, TEXT, false);
-            }
-        }
-        2 => {
-            label("SYSTEM");
-            let memory = format!("{:.1} / {:.0} GB", stats.used_gb, stats.total_gb);
-            let rows = [("CPU", stats.cpu, format!("{}%", stats.cpu)), ("Memory", stats.memory, memory)];
-            for (i, (name, percent, value)) in rows.into_iter().enumerate() {
-                let y = 36.0 + i as f32 * 40.0;
-                p.text(name, Rect::new(18.0, y, 100.0, 18.0), 12.0, false, white, Align::Left, TEXT, false);
-                p.text(&value, Rect::new(122.0, y, 120.0, 18.0), 12.0, false, grey, Align::Right, TEXT, false);
-                p.round(Rect::new(18.0, y + 22.0, 224.0, 6.0), 3.0, rgba(0x3a3a3c, 1.0));
-                p.round(Rect::new(18.0, y + 22.0, (224.0 * percent as f32 / 100.0).max(6.0), 6.0), 3.0, accent);
-            }
-        }
+        0 => calendar(p, now),
+        1 => now_playing(p, media, seconds),
+        2 => system_rings(p, stats),
         _ => {
-            label("NOTES");
-            let (text, color) = if notes.trim().is_empty() { ("Click to write a note.", grey) } else { (notes, white) };
-            p.text(text, Rect::new(18.0, 36.0, 224.0, h - 50.0), 13.0, false, color, Align::Left, TEXT, true);
+            let yellow = rgba(0xffd60a, 1.0);
+            p.round(Rect::new(20.0, 18.0, 4.0, 14.0), 2.0, yellow);
+            p.text("Notes", Rect::new(32.0, 14.0, 180.0, 22.0), 13.0, true, yellow, Align::Left, TEXT, false);
+            p.text("\u{E70F}", Rect::new(w - 40.0, 14.0, 22.0, 22.0), 12.0, false, rgba(GREY, 1.0), Align::Center, ICONS, false);
+            let empty = notes.trim().is_empty();
+            let text = if empty { "Click to write a note." } else { notes };
+            let color = rgba(if empty { GREY } else { 0xffffff }, 1.0);
+            p.text(text, Rect::new(20.0, 46.0, w - 40.0, h - 60.0), 13.0, false, color, Align::Left, TEXT, true);
         }
     }
 }

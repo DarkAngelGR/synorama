@@ -91,6 +91,12 @@ pub struct Media {
     pub playing: bool,
     pub art: Option<IWICBitmapSource>,
     art_for: String,
+    /// A bright colour taken from the album art.
+    accent: Option<u32>,
+    /// Song position and length in seconds; zero length when the player does not say.
+    position: f64,
+    pub length: f64,
+    read_at: Option<std::time::Instant>,
 }
 
 impl Media {
@@ -103,6 +109,18 @@ impl Media {
         !self.title.is_empty()
     }
 
+    pub fn accent(&self) -> u32 {
+        self.accent.unwrap_or(0x0a84ff)
+    }
+
+    pub fn position(&self) -> f64 {
+        let since = match (self.playing, self.read_at) {
+            (true, Some(t)) => t.elapsed().as_secs_f64(),
+            _ => 0.0,
+        };
+        (self.position + since).clamp(0.0, self.length.max(0.0))
+    }
+
     pub fn refresh(&mut self, f: &Factories) {
         if self.read(f).is_err() {
             self.session = None;
@@ -111,6 +129,8 @@ impl Media {
             self.playing = false;
             self.art = None;
             self.art_for.clear();
+            self.accent = None;
+            self.length = 0.0;
         }
     }
 
@@ -121,16 +141,35 @@ impl Media {
         self.title = p.Title()?.to_string();
         self.artist = p.Artist()?.to_string();
         self.playing = session.GetPlaybackInfo()?.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        self.read_timeline(&session);
         self.session = Some(session);
         let key = format!("{}|{}", self.title, self.artist);
         if key != self.art_for {
             // Art can arrive a moment after the title, so only remember success.
             self.art = p.Thumbnail().and_then(|t| decode(f, &t.OpenReadAsync()?.get()?)).ok();
+            self.accent = self.art.as_ref().and_then(accent_of);
             if self.art.is_some() {
                 self.art_for = key;
             }
         }
         Ok(())
+    }
+
+    fn read_timeline(&mut self, session: &GlobalSystemMediaTransportControlsSession) {
+        self.length = 0.0;
+        let Ok(t) = session.GetTimelineProperties() else { return };
+        let (Ok(at), Ok(end), Ok(updated)) = (t.Position(), t.EndTime(), t.LastUpdatedTime()) else { return };
+        let seconds = |ticks: i64| ticks as f64 / 10_000_000.0;
+        let mut position = seconds(at.Duration);
+        // Players report the position only now and then; add the time since.
+        if self.playing && updated.UniversalTime > 0 {
+            let now = unsafe { GetSystemTimeAsFileTime() };
+            let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+            position += seconds((now - updated.UniversalTime).max(0));
+        }
+        self.position = position;
+        self.length = seconds(end.Duration);
+        self.read_at = Some(std::time::Instant::now());
     }
 
     pub fn previous(&self) {
@@ -172,6 +211,27 @@ fn decode(f: &Factories, stream: &windows::Storage::Streams::IRandomAccessStream
         let bitmap = f.wic.CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)?;
         bitmap.cast()
     }
+}
+
+/// Average of the colourful pixels, brightened so it reads on a dark card.
+fn accent_of(art: &IWICBitmapSource) -> Option<u32> {
+    let mut pixels = vec![0u8; 96 * 96 * 4];
+    unsafe { art.CopyPixels(std::ptr::null(), 96 * 4, &mut pixels).ok()? };
+    let (mut sum, mut total) = ([0f32; 3], 0f32);
+    for p in pixels.chunks_exact(4) {
+        let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let colourful = (r.max(g).max(b) - r.min(g).min(b)) / 255.0;
+        let weight = colourful * colourful + 0.002;
+        sum[0] += r * weight;
+        sum[1] += g * weight;
+        sum[2] += b * weight;
+        total += weight;
+    }
+    let [r, g, b] = sum.map(|v| v / total);
+    let lift = 235.0 / r.max(g).max(b).max(1.0);
+    // Mix in some white so dark or very pure colours stay legible.
+    let [r, g, b] = [r, g, b].map(|v| ((v * lift) * 0.82 + 255.0 * 0.18).min(255.0) as u32);
+    Some((r << 16) | (g << 8) | b)
 }
 
 fn class_of(h: HWND) -> String {

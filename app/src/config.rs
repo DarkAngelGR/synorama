@@ -26,7 +26,7 @@ impl Config {
             wallpaper: 1,
             video: String::new(),
             widget_on: [true; WIDGETS],
-            widget_pos: [(x, 60), (x, 370), (x, 500), (x, 640)],
+            widget_pos: [(x, 56), (x, 376), (x, 544), (x, 698)],
         };
         let text = fs::read_to_string(folder().join("config.ini")).unwrap_or_default();
         for line in text.lines() {

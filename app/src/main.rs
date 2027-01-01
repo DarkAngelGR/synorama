@@ -37,6 +37,7 @@ const TICK: usize = 1; // 500 ms: refresh information
 const ANIMATE: usize = 2; // island animation
 const FRAME: usize = 3; // wallpaper, about 30 frames a second
 const CLOSE: usize = 4; // delayed island close
+const DANCE: usize = 5; // equalizer bars while music plays
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -63,6 +64,7 @@ struct App {
     full_screen: bool,
     tracking: bool,
     dragging_volume: bool,
+    started: std::time::Instant,
 }
 
 thread_local! {
@@ -82,17 +84,19 @@ fn now() -> SYSTEMTIME {
 impl App {
     fn paint_island(&mut self) {
         let time = now();
+        let seconds = self.started.elapsed().as_secs_f32();
         let (island, media, stats) = (&self.island, &self.media, &self.stats);
-        self.island_surface.paint(&self.f, |p| island.draw(p, media, stats, &time));
+        self.island_surface.paint(&self.f, |p| island.draw(p, media, stats, &time, seconds));
         self.island_surface.present(self.island_hwnd);
     }
 
     fn paint_widgets(&mut self) {
         let time = now();
+        let seconds = self.started.elapsed().as_secs_f32();
         for (kind, w) in self.widgets.iter().enumerate() {
             if self.config.widget_on[kind] {
                 let (media, stats, notes) = (&self.media, &self.stats, &self.notes);
-                w.surface.paint(&self.f, |p| widgets::draw(p, kind, media, stats, &time, notes));
+                w.surface.paint(&self.f, |p| widgets::draw(p, kind, media, stats, &time, notes, seconds));
                 w.surface.present(w.hwnd);
             }
         }
@@ -125,6 +129,14 @@ impl App {
             self.stats.refresh();
             self.animate();
             self.paint_island();
+            // Only run the fast timer while there is something moving to show.
+            unsafe {
+                if self.media.playing {
+                    SetTimer(Some(self.main), DANCE, 80, None);
+                } else {
+                    let _ = KillTimer(Some(self.main), DANCE);
+                }
+            }
             if !covered {
                 self.paint_widgets();
             }
@@ -175,7 +187,8 @@ impl App {
     }
 
     fn set_volume_from(&mut self, x: f32) {
-        system::set_volume((x - island::VOLUME_BAR.x) / island::VOLUME_BAR.w);
+        let bar = island::volume_bar(self.media.has_song());
+        system::set_volume((x - bar.x) / bar.w);
         self.paint_island();
     }
 }
@@ -282,7 +295,7 @@ extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut p);
             }
-            let button = with_app(|a| a.widget_of(hwnd).and_then(|k| widgets::hit(k, p.x as f32 / a.scale, p.y as f32 / a.scale))).flatten();
+            let button = with_app(|a| a.widget_of(hwnd).and_then(|k| widgets::hit(k, p.x as f32 / a.scale - widgets::MARGIN, p.y as f32 / a.scale - widgets::MARGIN))).flatten();
             return LRESULT(if button.is_some() { HTCLIENT } else { HTCAPTION } as isize);
         }
         WM_EXITSIZEMOVE => {
@@ -292,7 +305,8 @@ extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     unsafe {
                         let _ = GetWindowRect(hwnd, &mut r);
                     }
-                    a.config.widget_pos[k] = (r.left, r.top);
+                    let margin = (widgets::MARGIN * a.scale).round() as i32;
+                    a.config.widget_pos[k] = (r.left + margin, r.top + margin);
                     a.config.save();
                 }
             });
@@ -300,7 +314,7 @@ extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_LBUTTONDOWN => {
             let hit = with_app(|a| {
                 let (x, y) = point(lparam, a.scale);
-                let hit = a.widget_of(hwnd).and_then(|k| widgets::hit(k, x, y));
+                let hit = a.widget_of(hwnd).and_then(|k| widgets::hit(k, x - widgets::MARGIN, y - widgets::MARGIN));
                 match hit {
                     Some(widgets::Hit::Previous) => a.media.previous(),
                     Some(widgets::Hit::Play) => a.media.toggle(),
@@ -520,6 +534,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                     a.paint_island();
                 }
+                DANCE => {
+                    if !a.full_screen {
+                        a.paint_island();
+                    }
+                }
                 FRAME => {
                     if let Some(w) = &mut a.wallpaper {
                         w.frame(&a.f, 0.033);
@@ -602,12 +621,13 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
         island.open = open;
         island.settle(&media);
         let s = Surface::new(&f, island::WIDTH as i32, island::HEIGHT as i32, 1.0)?;
-        s.paint(&f, |p| island.draw(p, &media, &stats, &time));
+        s.paint(&f, |p| island.draw(p, &media, &stats, &time, 1.3));
         let _ = s.save_bmp(&folder.join(format!("{name}.bmp")));
     }
     for (kind, (w, h)) in widgets::SIZES.iter().enumerate() {
-        let s = Surface::new(&f, *w as i32, *h as i32, 1.0)?;
-        s.paint(&f, |p| widgets::draw(p, kind, &media, &stats, &time, &config::load_notes()));
+        let m = 2.0 * widgets::MARGIN;
+        let s = Surface::new(&f, (*w + m) as i32, (*h + m) as i32, 1.0)?;
+        s.paint(&f, |p| widgets::draw(p, kind, &media, &stats, &time, &config::load_notes(), 1.3));
         let _ = s.save_bmp(&folder.join(format!("widget{kind}.bmp")));
     }
     Ok(())
@@ -666,6 +686,9 @@ fn run() -> Result<()> {
             // Keep saved positions on screen if the resolution changed.
             let (x, y) = config.widget_pos[kind];
             let (x, y) = (x.clamp(0, (screen.0 - w).max(0)), y.clamp(0, (screen.1 - h).max(0)));
+            // Saved positions are for the card; the window starts a margin further out.
+            let margin = px(widgets::MARGIN);
+            let (x, y, w, h) = (x - margin, y - margin, w + 2 * margin, h + 2 * margin);
             let hwnd = create(w!("NotchWidget"), WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, x, y, w, h)?;
             // Owned by the desktop, so "Show desktop" does not hide them.
             if let Some(p) = progman {
@@ -710,6 +733,7 @@ fn run() -> Result<()> {
             full_screen: false,
             tracking: false,
             dragging_volume: false,
+            started: std::time::Instant::now(),
         };
         app.island.settle(&app.media);
         app.paint_island();

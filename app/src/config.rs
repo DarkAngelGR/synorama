@@ -1,4 +1,4 @@
-//! Settings and notes, stored as plain text in %APPDATA%\Notch.
+﻿//! Settings and notes, stored as plain text in %APPDATA%\Notch.
 use std::{fs, path::PathBuf};
 
 pub const WIDGETS: usize = 4;
@@ -10,6 +10,9 @@ pub struct Config {
     pub video: String,
     pub widget_on: [bool; WIDGETS],
     pub widget_pos: [(i32, i32); WIDGETS],
+    pub locked: bool,
+    pub game_mode: bool,
+    pub low_fps: bool,
 }
 
 pub fn folder() -> PathBuf {
@@ -19,15 +22,23 @@ pub fn folder() -> PathBuf {
     dir
 }
 
+pub fn default_positions(screen_w: i32, scale: f32) -> [(i32, i32); WIDGETS] {
+    let at = |v: f32| (v * scale).round() as i32;
+    let x = screen_w - at(300.0);
+    [(x, at(56.0)), (x - at(276.0), at(376.0)), (x, at(376.0)), (x, at(530.0))]
+}
+
 impl Config {
-    pub fn load(screen_w: i32) -> Config {
-        let x = screen_w - 300;
+    pub fn load(screen_w: i32, scale: f32) -> Config {
         let mut c = Config {
             wallpaper: 1,
             video: String::new(),
             // Now playing starts off: the island already shows the song.
             widget_on: [true, false, true, true],
-            widget_pos: [(x, 56), (x, 376), (x, 376), (x, 530)],
+            widget_pos: default_positions(screen_w, scale),
+            locked: false,
+            game_mode: false,
+            low_fps: false,
         };
         let text = fs::read_to_string(folder().join("config.ini")).unwrap_or_default();
         for line in text.lines() {
@@ -35,6 +46,9 @@ impl Config {
             match key {
                 "wallpaper" => c.wallpaper = value.parse().unwrap_or(1),
                 "video" => c.video = value.to_string(),
+                "locked" => c.locked = value == "1",
+                "game_mode" => c.game_mode = value == "1",
+                "low_fps" => c.low_fps = value == "1",
                 _ => {
                     for i in 0..WIDGETS {
                         if key == format!("on{i}") {
@@ -55,26 +69,74 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let mut out = format!("wallpaper={}\nvideo={}\n", self.wallpaper, self.video);
+        let mut out = format!(
+            "wallpaper={}\nvideo={}\nlocked={}\ngame_mode={}\nlow_fps={}\n",
+            self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8
+        );
         for i in 0..WIDGETS {
             out += &format!("on{i}={}\n", self.widget_on[i] as u8);
             out += &format!("pos{i}={},{}\n", self.widget_pos[i].0, self.widget_pos[i].1);
         }
-        let _ = fs::write(folder().join("config.ini"), out);
+        if let Err(e) = replace("config.ini", &out) {
+            log(&format!("could not save settings: {e}"));
+        }
     }
+}
+
+/// Writes to a temporary file first, so a crash cannot leave half a file.
+fn replace(name: &str, text: &str) -> std::io::Result<()> {
+    let temporary = folder().join(format!("{name}.tmp"));
+    fs::write(&temporary, text)?;
+    fs::rename(temporary, folder().join(name))
 }
 
 pub fn load_notes() -> String {
     fs::read_to_string(folder().join("notes.txt")).unwrap_or_default()
 }
 
-pub fn save_notes(text: &str) {
-    let _ = fs::write(folder().join("notes.txt"), text);
+pub fn save_notes(text: &str) -> bool {
+    match replace("notes.txt", text) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("could not save notes: {e}"));
+            false
+        }
+    }
+}
+
+/// Ticks or unticks the checkbox on one line of the notes.
+pub fn toggle_check(notes: &str, line: usize) -> String {
+    notes
+        .lines()
+        .enumerate()
+        .map(|(i, l)| match (i == line, l.strip_prefix("- [ ]"), l.strip_prefix("- [x]")) {
+            (true, Some(rest), _) => format!("- [x]{rest}"),
+            (true, _, Some(rest)) => format!("- [ ]{rest}"),
+            _ => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn log(message: &str) {
     use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(folder().join("log.txt")) {
+    let path = folder().join("log.txt");
+    // Start again rather than grow without limit.
+    if fs::metadata(&path).is_ok_and(|m| m.len() > 100_000) {
+        let _ = fs::remove_file(&path);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checkbox_toggles_only_its_own_line() {
+        let notes = "- [ ] milk\n- [x] eggs\nplain";
+        assert_eq!(super::toggle_check(notes, 0), "- [x] milk\n- [x] eggs\nplain");
+        assert_eq!(super::toggle_check(notes, 1), "- [ ] milk\n- [ ] eggs\nplain");
+        assert_eq!(super::toggle_check(notes, 2), notes);
     }
 }

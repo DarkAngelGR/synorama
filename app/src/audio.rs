@@ -14,10 +14,15 @@ const SIZE: usize = 2048;
 
 static LISTEN: AtomicBool = AtomicBool::new(false);
 static LEVELS: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS];
+static WORKER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
 /// Capture only runs while the bars are actually on screen.
 pub fn listen(on: bool) {
-    LISTEN.store(on, Ordering::Relaxed);
+    if LISTEN.swap(on, Ordering::Relaxed) != on && on {
+        if let Some(worker) = WORKER.get() {
+            worker.unpark();
+        }
+    }
 }
 
 /// Current bar heights, each 0..1.
@@ -68,12 +73,11 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 /// Loudness of each band in a block of mono samples. A full-scale tone is about 1.
 fn measure(samples: &[f32], rate: f32) -> [f32; BANDS] {
     let n = samples.len();
-    let mut re: Vec<f32> = samples
-        .iter()
-        .enumerate()
-        .map(|(i, s)| s * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos()))
-        .collect();
-    let mut im = vec![0.0; n];
+    // Fixed buffers: this runs about thirty times a second.
+    let (mut re, mut im) = ([0.0f32; SIZE], [0.0f32; SIZE]);
+    for (i, (out, s)) in re.iter_mut().zip(samples).enumerate() {
+        *out = s * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos());
+    }
     fft(&mut re, &mut im);
     std::array::from_fn(|band| {
         let bin = |hz: f32| ((hz * n as f32 / rate) as usize).clamp(1, n / 2);
@@ -140,7 +144,7 @@ fn capture() -> Result<()> {
         let mut heard = Instant::now();
         let mut checked = Instant::now();
         while LISTEN.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(30));
             while reader.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 reader.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
@@ -169,7 +173,7 @@ fn capture() -> Result<()> {
 }
 
 pub fn start() {
-    std::thread::spawn(|| {
+    let handle = std::thread::spawn(|| {
         unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
                 return;
@@ -186,9 +190,13 @@ pub fn start() {
                 }
                 publish([0.0; BANDS]);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            // Sleep with no wakeups at all until the bars are wanted again.
+            while !LISTEN.load(Ordering::Relaxed) {
+                std::thread::park();
+            }
         }
     });
+    let _ = WORKER.set(handle.thread().clone());
 }
 
 #[cfg(test)]

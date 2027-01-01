@@ -1,4 +1,6 @@
 //! A transparent, per-pixel-alpha surface drawn with Direct2D.
+use std::cell::RefCell;
+use std::collections::HashMap;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -18,7 +20,11 @@ pub struct Factories {
     pub d2d: ID2D1Factory,
     pub write: IDWriteFactory,
     pub wic: IWICImagingFactory,
+    /// Text styles are reused instead of being rebuilt for every frame.
+    formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
 }
+
+type FormatKey = (u32, bool, u8, &'static str, bool);
 
 impl Factories {
     pub fn new() -> Result<Factories> {
@@ -27,6 +33,7 @@ impl Factories {
                 d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
                 write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?,
+                formats: Default::default(),
             })
         }
     }
@@ -111,22 +118,18 @@ impl Painter<'_> {
         unsafe { self.rt.PopAxisAlignedClip() };
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn text(&self, s: &str, r: Rect, size: f32, bold: bool, color: D2D1_COLOR_F, align: Align, font: &str, wrap: bool) {
-        let wide: Vec<u16> = s.encode_utf16().collect();
+    fn format(&self, size: f32, bold: bool, align: Align, font: &'static str, wrap: bool) -> Option<IDWriteTextFormat> {
+        let key = (size.to_bits(), bold, align as u8, font, wrap);
+        if let Some(found) = self.f.formats.borrow().get(&key) {
+            return Some(found.clone());
+        }
         unsafe {
             let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
-            let Ok(format) = self.f.write.CreateTextFormat(
-                &HSTRING::from(font),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("en-us"),
-            ) else {
-                return;
-            };
+            let format = self
+                .f
+                .write
+                .CreateTextFormat(&HSTRING::from(font), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))
+                .ok()?;
             let _ = format.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -142,8 +145,67 @@ impl Painter<'_> {
                     let _ = format.SetTrimming(&trim, &sign);
                 }
             }
-            if let Some(b) = self.brush(color) {
-                self.rt.DrawText(&wide, &format, &r.d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.f.formats.borrow_mut().insert(key, format.clone());
+            Some(format)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn text(&self, s: &str, r: Rect, size: f32, bold: bool, color: D2D1_COLOR_F, align: Align, font: &'static str, wrap: bool) {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        if let (Some(format), Some(brush)) = (self.format(size, bold, align, font, wrap), self.brush(color)) {
+            unsafe { self.rt.DrawText(&wide, &format, &r.d2d(), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) };
+        }
+    }
+
+    /// Width of one line of text.
+    fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let Some(format) = self.format(size, bold, Align::Left, TEXT, false) else { return 0.0 };
+        unsafe {
+            let Ok(layout) = self.f.write.CreateTextLayout(&wide, &format, 4000.0, 100.0) else { return 0.0 };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            match layout.GetMetrics(&mut metrics) {
+                Ok(()) => metrics.width,
+                Err(_) => 0.0,
+            }
+        }
+    }
+
+    /// A line that slides back and forth when it is too long to fit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn marquee(&self, s: &str, r: Rect, size: f32, bold: bool, color: D2D1_COLOR_F, seconds: f32) {
+        let width = self.measure(s, size, bold);
+        if width <= r.w {
+            return self.text(s, r, size, bold, color, Align::Left, TEXT, false);
+        }
+        let travel = width - r.w + 2.0;
+        let (hold, slide) = (1.6, travel / 28.0);
+        let t = seconds % (2.0 * (hold + slide));
+        let offset = if t < hold {
+            0.0
+        } else if t < hold + slide {
+            (t - hold) * 28.0
+        } else if t < 2.0 * hold + slide {
+            travel
+        } else {
+            travel - (t - 2.0 * hold - slide) * 28.0
+        };
+        self.clip(r);
+        self.text(s, Rect::new(r.x - offset, r.y, width + 4.0, r.h), size, bold, color, Align::Left, TEXT, false);
+        self.unclip();
+    }
+
+    /// A soft round glow that fades to nothing.
+    pub fn glow(&self, x: f32, y: f32, radius: f32, color: D2D1_COLOR_F) {
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color }, D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { a: 0.0, ..color } }];
+        unsafe {
+            let Ok(list) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let center = Vector2 { X: x, Y: y };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center, radiusX: radius, radiusY: radius, ..Default::default() };
+            if let Ok(brush) = self.rt.CreateRadialGradientBrush(&props, None, &list) {
+                brush.SetOpacity(self.opacity.get());
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: radius, radiusY: radius }, &brush);
             }
         }
     }
@@ -274,7 +336,8 @@ pub struct Surface {
     bits: *mut u8,
     pub w: i32,
     pub h: i32,
-    target: ID2D1DCRenderTarget,
+    target: RefCell<ID2D1DCRenderTarget>,
+    props: D2D1_RENDER_TARGET_PROPERTIES,
 }
 
 impl Surface {
@@ -302,21 +365,34 @@ impl Surface {
                 dpiY: 96.0 * scale,
                 ..Default::default()
             };
-            let target = f.d2d.CreateDCRenderTarget(&props)?;
+            let target = RefCell::new(Surface::target(f, &props, dc, w, h)?);
+            Ok(Surface { dc, bitmap, old, bits: bits.cast(), w, h, target, props })
+        }
+    }
+
+    fn target(f: &Factories, props: &D2D1_RENDER_TARGET_PROPERTIES, dc: HDC, w: i32, h: i32) -> Result<ID2D1DCRenderTarget> {
+        unsafe {
+            let target = f.d2d.CreateDCRenderTarget(props)?;
             target.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
-            Ok(Surface { dc, bitmap, old, bits: bits.cast(), w, h, target })
+            Ok(target)
         }
     }
 
     pub fn paint(&self, f: &Factories, draw: impl FnOnce(&Painter)) {
         unsafe {
-            let Ok(rt) = self.target.cast::<ID2D1RenderTarget>() else { return };
+            let Ok(rt) = self.target.borrow().cast::<ID2D1RenderTarget>() else { return };
             rt.BeginDraw();
             rt.Clear(Some(&rgba(0, 0.0)));
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             draw(&Painter { rt: rt.clone(), f, opacity: 1.0.into() });
             if let Err(e) = rt.EndDraw(None, None) {
-                crate::config::log(&format!("draw failed: {e}"));
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    if let Ok(fresh) = Surface::target(f, &self.props, self.dc, self.w, self.h) {
+                        *self.target.borrow_mut() = fresh;
+                    }
+                } else {
+                    crate::config::log(&format!("draw failed: {e}"));
+                }
             }
         }
     }

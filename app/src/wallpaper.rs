@@ -1,6 +1,7 @@
 //! Live wallpaper: a window placed behind the desktop icons.
 use crate::config;
 use crate::draw::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -12,6 +13,9 @@ use windows_numerics::Vector2;
 
 pub const NAMES: [&str; 5] = ["Off", "Waves", "Aurora", "Starfield", "My video"];
 
+/// Set when a video cannot be played, so the app can say so.
+pub static VIDEO_FAILED: AtomicBool = AtomicBool::new(false);
+
 #[implement(IMFMediaEngineNotify)]
 struct Notify;
 
@@ -19,6 +23,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> Result<()> {
         if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
             config::log(&format!("video error {param1} {param2:#x}"));
+            VIDEO_FAILED.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -130,6 +135,11 @@ impl Wallpaper {
         }
     }
 
+    /// True for the built-in scenes, which need a frame timer.
+    pub fn animated(&self) -> bool {
+        matches!(self.content, Content::Scene { .. }) && !self.paused
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         // Checked every time: a video that was still loading may have started since.
@@ -146,14 +156,12 @@ impl Wallpaper {
     }
 
     /// Draws the next frame of a built-in scene. Videos draw themselves.
-    pub fn frame(&mut self, f: &Factories, seconds: f32) {
-        if self.paused {
-            return;
-        }
+    /// Returns false when the graphics device was lost and the wallpaper must be rebuilt.
+    pub fn frame(&mut self, f: &Factories, seconds: f32) -> bool {
         if let Content::Scene { target, kind, time } = &mut self.content {
             *time += seconds;
             unsafe {
-                let Ok(rt) = target.cast::<ID2D1RenderTarget>() else { return };
+                let Ok(rt) = target.cast::<ID2D1RenderTarget>() else { return true };
                 let size = rt.GetSize();
                 rt.BeginDraw();
                 let painter = Painter { rt: rt.clone(), f, opacity: 1.0.into() };
@@ -162,9 +170,12 @@ impl Wallpaper {
                     2 => aurora(&painter, size.width, size.height, *time),
                     _ => starfield(&painter, size.width, size.height, *time),
                 }
-                let _ = rt.EndDraw(None, None);
+                if let Err(e) = rt.EndDraw(None, None) {
+                    return e.code() != D2DERR_RECREATE_TARGET;
+                }
             }
         }
+        true
     }
 }
 
@@ -180,19 +191,7 @@ impl Drop for Wallpaper {
 }
 
 fn background(p: &Painter, w: f32, h: f32, top: u32, bottom: u32) {
-    const BANDS: i32 = 64;
-    let mix = |t: f32| {
-        let part = |shift: u32| {
-            let (a, b) = (((top >> shift) & 255) as f32, ((bottom >> shift) & 255) as f32);
-            ((a + (b - a) * t) as u32) << shift
-        };
-        part(16) | part(8) | part(0)
-    };
-    unsafe { p.rt.Clear(Some(&rgba(top, 1.0))) };
-    for i in 0..BANDS {
-        let y = h * i as f32 / BANDS as f32;
-        p.round(Rect::new(0.0, y, w, h / BANDS as f32 + 1.0), 0.0, rgba(mix(i as f32 / BANDS as f32), 1.0));
-    }
+    p.gradient(Rect::new(0.0, 0.0, w, h), 0.0, rgba(top, 1.0), rgba(bottom, 1.0));
 }
 
 /// Fills everything below a moving curve.
@@ -227,6 +226,10 @@ fn waves(p: &Painter, w: f32, h: f32, t: f32) {
 
 fn aurora(p: &Painter, w: f32, h: f32, t: f32) {
     background(p, w, h, 0x020611, 0x0b1f2a);
+    for (x, y, color) in [(0.24, 0.40, 0x1fd6a0u32), (0.58, 0.52, 0x2aa8d8), (0.82, 0.38, 0x7b5cd6)] {
+        let drift = (t * 0.07 + x * 9.0).sin() * 0.06;
+        p.glow((x + drift) * w, y * h, h * 0.42, rgba(color, 0.22));
+    }
     for (i, color) in [0x1fd6a0u32, 0x2aa8d8, 0x7b5cd6].into_iter().enumerate() {
         let k = i as f32;
         for layer in 0..6 {
@@ -252,6 +255,14 @@ fn starfield(p: &Painter, w: f32, h: f32, t: f32) {
         let (x, y, depth) = (random(), random(), random());
         let sx = (x + t * (0.004 + depth * 0.018)).fract() * w;
         let twinkle = 0.75 + 0.25 * (t * 2.0 + x * 40.0).sin();
-        p.circle(sx, y * h, 0.6 + depth * 1.6, rgba(0xdfe6ff, (0.25 + depth * 0.75) * twinkle));
+        let color = match (y * 977.0) as u32 % 5 {
+            0 => 0xffe2c4,
+            1 => 0xbfd4ff,
+            _ => 0xeef1ff,
+        };
+        if depth > 0.93 {
+            p.glow(sx, y * h, 9.0, rgba(color, 0.30 * twinkle));
+        }
+        p.circle(sx, y * h, 0.6 + depth * 1.6, rgba(color, (0.25 + depth * 0.75) * twinkle));
     }
 }

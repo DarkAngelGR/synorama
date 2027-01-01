@@ -1,23 +1,39 @@
-//! The island at the top of the screen. Coordinates are device independent pixels.
+﻿//! The island at the top of the screen. Coordinates are device independent pixels.
 use crate::audio;
 use crate::draw::*;
 use crate::system::{self, Media, Stats};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::SYSTEMTIME;
 
 pub const WIDTH: f32 = 440.0;
 pub const HEIGHT: f32 = 244.0;
 
 const GREY: u32 = 0x8e8e93;
+const ORANGE: u32 = 0xff9f0a;
 const OPEN_W: f32 = 400.0;
 const LEFT: f32 = (WIDTH - OPEN_W) / 2.0;
+const TOP: f32 = 3.0;
+const TIMER_MINUTES: [u64; 4] = [0, 5, 15, 25];
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
     Previous,
     Play,
     Next,
+    Seek,
     Mute,
     Volume,
+    Timer,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Open,
+    Volume,
+    Alarm,
+    Playing,
+    Timer,
+    Idle,
 }
 
 pub struct Island {
@@ -27,6 +43,12 @@ pub struct Island {
     speed_w: f32,
     speed_h: f32,
     pub hover: Option<Hit>,
+    /// The closed pill shows the volume until this moment.
+    pub volume_until: Option<Instant>,
+    timer_choice: usize,
+    timer_end: Option<Instant>,
+    /// The countdown has finished and not been looked at yet.
+    pub alarm: bool,
 }
 
 pub const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -37,6 +59,10 @@ pub const MONTHS: [&str; 12] = [
 
 pub fn volume_bar(has_song: bool) -> Rect {
     Rect::new(LEFT + 52.0, if has_song { 166.0 } else { 78.0 }, OPEN_W - 120.0, 24.0)
+}
+
+pub fn seek_bar() -> Rect {
+    Rect::new(LEFT + 66.0, 94.0, OPEN_W - 132.0, 18.0)
 }
 
 pub fn clock_time(seconds: f64) -> String {
@@ -50,24 +76,77 @@ pub fn clock_time(seconds: f64) -> String {
 
 impl Island {
     pub fn new() -> Island {
-        Island { open: false, w: 104.0, h: 30.0, speed_w: 0.0, speed_h: 0.0, hover: None }
+        Island {
+            open: false,
+            w: 104.0,
+            h: 30.0,
+            speed_w: 0.0,
+            speed_h: 0.0,
+            hover: None,
+            volume_until: None,
+            timer_choice: 0,
+            timer_end: None,
+            alarm: false,
+        }
+    }
+
+    /// Off, 5, 15, 25 minutes, then off again.
+    pub fn cycle_timer(&mut self) {
+        self.timer_choice = (self.timer_choice + 1) % TIMER_MINUTES.len();
+        let minutes = TIMER_MINUTES[self.timer_choice];
+        self.timer_end = (minutes > 0).then(|| Instant::now() + Duration::from_secs(minutes * 60));
+        self.alarm = false;
+    }
+
+    /// True once, at the moment the countdown ends.
+    pub fn timer_finished(&mut self) -> bool {
+        if self.timer_end.is_some_and(|end| Instant::now() >= end) {
+            (self.timer_end, self.timer_choice, self.alarm) = (None, 0, true);
+            return true;
+        }
+        false
+    }
+
+    fn remaining(&self) -> Option<f64> {
+        self.timer_end.map(|end| end.saturating_duration_since(Instant::now()).as_secs_f64().ceil())
+    }
+
+    fn mode(&self, media: &Media) -> Mode {
+        if self.open {
+            Mode::Open
+        } else if self.volume_until.is_some_and(|t| Instant::now() < t) {
+            Mode::Volume
+        } else if self.alarm {
+            Mode::Alarm
+        } else if media.playing {
+            Mode::Playing
+        } else if self.timer_end.is_some() {
+            Mode::Timer
+        } else {
+            Mode::Idle
+        }
     }
 
     fn target(&self, media: &Media) -> (f32, f32) {
-        if self.open {
-            (OPEN_W, if media.has_song() { 226.0 } else { 138.0 })
-        } else if media.playing {
-            (268.0, 34.0)
-        } else {
-            (104.0, 30.0)
+        match self.mode(media) {
+            Mode::Open => (OPEN_W, if media.has_song() { 226.0 } else { 138.0 }),
+            Mode::Volume => (240.0, 34.0),
+            Mode::Alarm => (200.0, 34.0),
+            Mode::Playing => (if self.timer_end.is_some() { 304.0 } else { 268.0 }, 34.0),
+            Mode::Timer => (156.0, 30.0),
+            Mode::Idle => (104.0, 30.0),
         }
+    }
+
+    pub fn settled(&self, media: &Media) -> bool {
+        (self.w, self.h) == self.target(media)
     }
 
     /// Moves one spring step. Returns true while still moving.
     pub fn step(&mut self, media: &Media) -> bool {
         let (tw, th) = self.target(media);
-        self.speed_w = (self.speed_w + (tw - self.w) * 0.16) * 0.64;
-        self.speed_h = (self.speed_h + (th - self.h) * 0.16) * 0.64;
+        self.speed_w = (self.speed_w + (tw - self.w) * 0.16) * 0.62;
+        self.speed_h = (self.speed_h + (th - self.h) * 0.16) * 0.62;
         self.w += self.speed_w;
         self.h += self.speed_h;
         if (tw - self.w).abs() + (th - self.h).abs() < 0.6 && self.speed_w.abs() + self.speed_h.abs() < 0.4 {
@@ -83,7 +162,12 @@ impl Island {
     }
 
     pub fn body(&self) -> Rect {
-        Rect::new((WIDTH - self.w) / 2.0, 3.0, self.w, self.h)
+        Rect::new((WIDTH - self.w) / 2.0, TOP, self.w, self.h)
+    }
+
+    fn timer_chip(&self, media: &Media) -> Rect {
+        let h = self.target(media).1;
+        Rect::new(WIDTH / 2.0 - 30.0, TOP + h - 31.0, 68.0, 22.0)
     }
 
     fn buttons(&self, media: &Media) -> Vec<(Hit, Rect)> {
@@ -96,10 +180,14 @@ impl Island {
             v.push((Hit::Previous, Rect::new(middle - 74.0, 122.0, 36.0, 36.0)));
             v.push((Hit::Play, Rect::new(middle - 20.0, 120.0, 40.0, 40.0)));
             v.push((Hit::Next, Rect::new(middle + 38.0, 122.0, 36.0, 36.0)));
+            if media.length > 0.0 {
+                v.push((Hit::Seek, seek_bar()));
+            }
         }
         let bar = volume_bar(media.has_song());
         v.push((Hit::Mute, Rect::new(LEFT + 14.0, bar.y - 4.0, 32.0, 32.0)));
         v.push((Hit::Volume, bar));
+        v.push((Hit::Timer, self.timer_chip(media)));
         v
     }
 
@@ -110,13 +198,16 @@ impl Island {
     pub fn draw(&self, p: &Painter, media: &Media, stats: &Stats, now: &SYSTEMTIME, seconds: f32) {
         let body = self.body();
         let radius = if self.h < 44.0 { self.h / 2.0 } else { 32.0 };
+        // An invisible strip up to the screen edge, so flicking the mouse to the top finds the pill.
+        p.round(Rect::new(body.x, 0.0, body.w, TOP + 2.0), 0.0, rgba(0x000000, 0.005));
         p.round(body, radius, rgba(0x000000, 1.0));
         p.clip(body);
         let time = format!("{:02}:{:02}", now.wHour, now.wMinute);
         let white = rgba(0xffffff, 1.0);
         let grey = rgba(GREY, 1.0);
         let accent = rgba(media.accent(), 1.0);
-        let lit = media.has_song() && (self.open || media.playing);
+        let mode = self.mode(media);
+        let lit = media.has_song() && matches!(mode, Mode::Open | Mode::Playing);
         if lit {
             if let Some(blur) = &media.blur {
                 // Gently breathes while the music plays.
@@ -125,77 +216,129 @@ impl Island {
                 p.gradient(body, radius, rgba(0x000000, 0.22), rgba(0x000000, 0.68));
             }
         }
+        if mode == Mode::Open {
+            p.gradient(Rect::new(body.x, body.y, body.w, 46.0), radius, rgba(0xffffff, 0.07), rgba(0xffffff, 0.0));
+        }
         let edge = Rect::new(body.x + 0.75, body.y + 0.75, body.w - 1.5, body.h - 1.5);
-        let edge_color = if lit { rgba(media.accent(), 0.65) } else { rgba(0xffffff, 0.12) };
+        let edge_color = match mode {
+            Mode::Alarm => rgba(ORANGE, 0.9),
+            _ if lit => rgba(media.accent(), 0.65),
+            _ => rgba(0xffffff, 0.12),
+        };
         p.outline(edge, radius, edge_color);
         let soft = if lit { rgba(0xffffff, 0.72) } else { grey };
+        // Contents fade in while the island is still changing size.
+        let target = self.target(media);
+        let fade = (1.0 - (self.w - target.0).abs() / 110.0).clamp(0.0, 1.0);
+        p.opacity.set(fade);
+        let middle = body.y + body.h / 2.0;
 
-        if self.open && self.w > 300.0 {
-            // Fade the contents in as the island finishes growing.
-            p.opacity.set(((self.w - 300.0) / (OPEN_W - 300.0)).clamp(0.0, 1.0));
-            let date = format!("{}, {} {}", DAYS[now.wDayOfWeek as usize % 7], now.wDay, MONTHS[(now.wMonth as usize + 11) % 12]);
-            if media.has_song() {
-                p.art(media.art.as_ref(), Rect::new(LEFT + 20.0, 20.0, 66.0, 66.0), 14.0);
-                p.text(&media.title, Rect::new(LEFT + 100.0, 28.0, 238.0, 24.0), 15.0, true, white, Align::Left, TEXT, false);
-                p.text(&media.artist, Rect::new(LEFT + 100.0, 52.0, 238.0, 20.0), 12.5, false, soft, Align::Left, TEXT, false);
-                p.equalizer(LEFT + 354.0, 40.0, 24.0, audio::levels(), accent);
-                if media.length > 0.0 {
-                    let at = media.position();
-                    p.text(&clock_time(at), Rect::new(LEFT + 20.0, 94.0, 44.0, 18.0), 10.5, false, soft, Align::Left, TEXT, false);
-                    p.bar(Rect::new(LEFT + 66.0, 101.0, OPEN_W - 132.0, 4.0), (at / media.length) as f32, accent);
-                    p.text(&clock_time(media.length), Rect::new(LEFT + OPEN_W - 64.0, 94.0, 44.0, 18.0), 10.5, false, soft, Align::Right, TEXT, false);
-                }
-            } else {
-                p.text(&time, Rect::new(LEFT + 22.0, 14.0, 150.0, 48.0), 34.0, true, white, Align::Left, TEXT, false);
-                p.text(&date, Rect::new(LEFT + 150.0, 20.0, 228.0, 36.0), 13.0, false, soft, Align::Right, TEXT, false);
+        match mode {
+            Mode::Open => self.draw_open(p, media, stats, now, seconds, &time, soft),
+            Mode::Volume => {
+                let (level, muted) = system::volume();
+                let icon = if muted { "\u{E74F}" } else { "\u{E767}" };
+                p.text(icon, Rect::new(body.x + 10.0, body.y, 24.0, body.h), 14.0, false, white, Align::Center, ICONS, false);
+                p.bar(Rect::new(body.x + 42.0, middle - 3.0, body.w - 98.0, 6.0), level, white);
+                p.text(&format!("{}%", (level * 100.0).round()), Rect::new(body.x + body.w - 52.0, body.y, 40.0, body.h), 12.0, true, white, Align::Right, TEXT, false);
             }
-
-            let (level, muted) = system::volume();
-            for (hit, r) in self.buttons(media) {
-                let hovered = self.hover == Some(hit);
-                match hit {
-                    Hit::Volume => {
-                        let thickness = if hovered { 8.0 } else { 6.0 };
-                        let bar = Rect::new(r.x, r.y + (r.h - thickness) / 2.0, r.w, thickness);
-                        p.bar(bar, level, if muted { rgba(0xffffff, 0.35) } else { accent });
-                        let label = if muted { "Muted".to_string() } else { format!("{}%", (level * 100.0).round()) };
-                        p.text(&label, Rect::new(r.x + r.w + 6.0, r.y, 44.0, r.h), 12.0, false, soft, Align::Right, TEXT, false);
-                    }
-                    Hit::Play => {
-                        let grow = if hovered { 1.5 } else { 0.0 };
-                        p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0 + grow, accent);
-                        let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
-                        p.text(icon, r, 16.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
-                    }
-                    _ => {
-                        if hovered {
-                            p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0, rgba(0xffffff, 0.16));
-                        }
-                        let icon = match hit {
-                            Hit::Previous => "\u{F8AC}",
-                            Hit::Next => "\u{F8AD}",
-                            _ if muted => "\u{E74F}",
-                            _ => "\u{E767}",
-                        };
-                        p.text(icon, r, 15.0, false, white, Align::Center, ICONS, false);
-                    }
+            Mode::Alarm => p.text("Time's up", body, 13.5, true, rgba(ORANGE, 1.0), Align::Center, TEXT, false),
+            Mode::Playing => {
+                p.art(media.art.as_ref(), Rect::new(body.x + 8.0, middle - 12.0, 24.0, 24.0), 12.0);
+                let mut end = body.x + body.w - 34.0;
+                p.equalizer(end, middle, 20.0, audio::levels(), accent);
+                if let Some(left) = self.remaining() {
+                    end -= 46.0;
+                    p.text(&clock_time(left), Rect::new(end, body.y, 40.0, body.h), 11.5, true, rgba(ORANGE, 1.0), Align::Right, TEXT, false);
                 }
+                let title = Rect::new(body.x + 42.0, body.y, end - body.x - 50.0, body.h);
+                p.text(&media.title, title, 12.0, true, white, Align::Left, TEXT, false);
             }
-
-            let footer = body.y + self.h.min(self.target(media).1) - 30.0;
-            let left = if media.has_song() { format!("{date}  ·  {time}") } else { "Notch".to_string() };
-            p.text(&left, Rect::new(LEFT + 22.0, footer, 220.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
-            let right = format!("CPU {}%   ·   RAM {}%", stats.cpu, stats.memory);
-            p.text(&right, Rect::new(LEFT + 160.0, footer, 218.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);
-            p.opacity.set(1.0);
-        } else if media.playing && self.w > 190.0 {
-            let middle = body.y + body.h / 2.0;
-            p.art(media.art.as_ref(), Rect::new(body.x + 6.0, middle - 12.0, 24.0, 24.0), 12.0);
-            p.text(&media.title, Rect::new(body.x + 40.0, body.y, body.w - 78.0, body.h), 12.0, true, white, Align::Left, TEXT, false);
-            p.equalizer(body.x + body.w - 32.0, middle, 20.0, audio::levels(), accent);
-        } else if !self.open {
-            p.text(&time, body, 13.5, true, white, Align::Center, TEXT, false);
+            Mode::Timer => {
+                p.text(&time, Rect::new(body.x + 16.0, body.y, 60.0, body.h), 13.5, true, white, Align::Left, TEXT, false);
+                let left = clock_time(self.remaining().unwrap_or(0.0));
+                p.text(&left, Rect::new(body.x + body.w - 76.0, body.y, 60.0, body.h), 13.5, true, rgba(ORANGE, 1.0), Align::Right, TEXT, false);
+            }
+            Mode::Idle => p.text(&time, body, 13.5, true, white, Align::Center, TEXT, false),
         }
+        p.opacity.set(1.0);
         p.unclip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_open(&self, p: &Painter, media: &Media, stats: &Stats, now: &SYSTEMTIME, seconds: f32, time: &str, soft: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F) {
+        let body = self.body();
+        let white = rgba(0xffffff, 1.0);
+        let accent = rgba(media.accent(), 1.0);
+        let weekday = DAYS[now.wDayOfWeek as usize % 7];
+        let month = MONTHS[(now.wMonth as usize + 11) % 12];
+        if media.has_song() {
+            p.art(media.art.as_ref(), Rect::new(LEFT + 20.0, 20.0, 66.0, 66.0), 14.0);
+            p.marquee(&media.title, Rect::new(LEFT + 100.0, 28.0, 238.0, 24.0), 15.0, true, white, seconds);
+            p.marquee(&media.artist, Rect::new(LEFT + 100.0, 52.0, 238.0, 20.0), 12.5, false, soft, seconds);
+            p.equalizer(LEFT + 354.0, 40.0, 24.0, audio::levels(), accent);
+            if media.length > 0.0 {
+                let at = media.position();
+                let bar = seek_bar();
+                let hovered = self.hover == Some(Hit::Seek);
+                let thickness = if hovered { 7.0 } else { 4.0 };
+                let fraction = (at / media.length) as f32;
+                p.text(&clock_time(at), Rect::new(LEFT + 20.0, bar.y, 44.0, bar.h), 10.5, false, soft, Align::Left, TEXT, false);
+                p.bar(Rect::new(bar.x, bar.y + (bar.h - thickness) / 2.0, bar.w, thickness), fraction, accent);
+                if hovered {
+                    p.circle(bar.x + bar.w * fraction.clamp(0.0, 1.0), bar.y + bar.h / 2.0, 7.0, white);
+                }
+                p.text(&clock_time(media.length), Rect::new(LEFT + OPEN_W - 64.0, bar.y, 44.0, bar.h), 10.5, false, soft, Align::Right, TEXT, false);
+            }
+        } else {
+            p.text(time, Rect::new(LEFT + 22.0, 14.0, 150.0, 48.0), 34.0, true, white, Align::Left, TEXT, false);
+            p.text(&format!("{weekday}, {} {month}", now.wDay), Rect::new(LEFT + 150.0, 20.0, 228.0, 36.0), 13.0, false, soft, Align::Right, TEXT, false);
+        }
+
+        let (level, muted) = system::volume();
+        for (hit, r) in self.buttons(media) {
+            let hovered = self.hover == Some(hit);
+            match hit {
+                Hit::Seek => {}
+                Hit::Timer => {
+                    let running = self.remaining();
+                    p.round(r, r.h / 2.0, rgba(0xffffff, if hovered { 0.22 } else { 0.11 }));
+                    let label = running.map(clock_time).unwrap_or_else(|| "+ Timer".to_string());
+                    let color = if running.is_some() { rgba(ORANGE, 1.0) } else { soft };
+                    p.text(&label, r, 11.0, running.is_some(), color, Align::Center, TEXT, false);
+                }
+                Hit::Volume => {
+                    let thickness = if hovered { 8.0 } else { 6.0 };
+                    let bar = Rect::new(r.x, r.y + (r.h - thickness) / 2.0, r.w, thickness);
+                    p.bar(bar, level, if muted { rgba(0xffffff, 0.35) } else { accent });
+                    let label = if muted { "Muted".to_string() } else { format!("{}%", (level * 100.0).round()) };
+                    p.text(&label, Rect::new(r.x + r.w + 6.0, r.y, 44.0, r.h), 12.0, false, soft, Align::Right, TEXT, false);
+                }
+                Hit::Play => {
+                    let grow = if hovered { 1.5 } else { 0.0 };
+                    p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0 + grow, accent);
+                    let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
+                    p.text(icon, r, 16.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
+                }
+                _ => {
+                    if hovered {
+                        p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0, rgba(0xffffff, 0.16));
+                    }
+                    let icon = match hit {
+                        Hit::Previous => "\u{F8AC}",
+                        Hit::Next => "\u{F8AD}",
+                        _ if muted => "\u{E74F}",
+                        _ => "\u{E767}",
+                    };
+                    p.text(icon, r, 15.0, false, white, Align::Center, ICONS, false);
+                }
+            }
+        }
+
+        let footer = body.y + body.h - 31.0;
+        let left = if media.has_song() { format!("{} {} {}  ·  {time}", &weekday[..3], now.wDay, &month[..3]) } else { "Notch".to_string() };
+        p.text(&left, Rect::new(LEFT + 22.0, footer, 138.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
+        let right = format!("CPU {}%  ·  RAM {}%", stats.cpu, stats.memory);
+        p.text(&right, Rect::new(LEFT + 238.0, footer, 140.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);
     }
 }

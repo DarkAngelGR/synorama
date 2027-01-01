@@ -1,4 +1,4 @@
-//! Desktop widgets: calendar, now playing, system and notes.
+﻿//! Desktop widgets: calendar, now playing, system and notes.
 //! Coordinates are relative to the card; the window is larger by MARGIN for the shadow.
 use crate::draw::*;
 use crate::island::{clock_time, DAYS, MONTHS};
@@ -10,13 +10,17 @@ pub const SIZES: [(f32, f32); 4] = [(260.0, 304.0), (260.0, 152.0), (260.0, 138.
 pub const MARGIN: f32 = 14.0;
 
 const GREY: u32 = 0x8e8e93;
+const LINE: f32 = 22.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
     Previous,
     Play,
     Next,
+    Seek,
     Notes,
+    /// A checkbox on this line of the notes.
+    Check(usize),
 }
 
 const CONTROLS: [(Hit, f32); 3] = [(Hit::Previous, 60.0), (Hit::Play, 112.0), (Hit::Next, 164.0)];
@@ -25,11 +29,26 @@ fn control(left: f32) -> Rect {
     Rect::new(left, 106.0, 36.0, 36.0)
 }
 
-pub fn hit(kind: usize, x: f32, y: f32) -> Option<Hit> {
+pub fn seek_bar() -> Rect {
+    Rect::new(18.0, 84.0, SIZES[1].0 - 36.0, 16.0)
+}
+
+fn checkbox(line: &str) -> Option<(bool, &str)> {
+    line.strip_prefix("- [ ]")
+        .map(|t| (false, t.trim_start()))
+        .or_else(|| line.strip_prefix("- [x]").map(|t| (true, t.trim_start())))
+}
+
+pub fn hit(kind: usize, x: f32, y: f32, notes: &str) -> Option<Hit> {
     match kind {
+        1 if seek_bar().contains(x, y) => Some(Hit::Seek),
         1 => CONTROLS.into_iter().find(|(_, left)| control(*left).contains(x, y)).map(|(h, _)| h),
         // The title bar of the notes widget stays free for dragging.
-        3 if y > 40.0 && y < SIZES[3].1 && x > 0.0 && x < SIZES[3].0 => Some(Hit::Notes),
+        3 if y > 40.0 && y < SIZES[3].1 && x > 0.0 && x < SIZES[3].0 => {
+            let row = ((y - 44.0) / LINE).max(0.0) as usize;
+            let on_box = x < 42.0 && row < 5 && notes.lines().nth(row).is_some_and(|l| checkbox(l).is_some());
+            Some(if on_box { Hit::Check(row) } else { Hit::Notes })
+        }
         _ => None,
     }
 }
@@ -94,7 +113,7 @@ fn calendar(p: &Painter, now: &SYSTEMTIME) {
     }
 }
 
-fn now_playing(p: &Painter, media: &Media, seconds: f32) {
+fn now_playing(p: &Painter, media: &Media, hover: Option<Hit>) {
     let white = rgba(0xffffff, 1.0);
     let grey = rgba(GREY, 1.0);
     let (w, h) = SIZES[1];
@@ -107,21 +126,27 @@ fn now_playing(p: &Painter, media: &Media, seconds: f32) {
     // A wash of the album colour across the top of the card.
     p.gradient(Rect::new(0.0, 0.0, w, h), 24.0, rgba(media.accent(), 0.22), rgba(media.accent(), 0.0));
     p.art(media.art.as_ref(), Rect::new(16.0, 16.0, 62.0, 62.0), 13.0);
-    p.text(&media.title, Rect::new(90.0, 24.0, 130.0, 24.0), 13.5, true, white, Align::Left, TEXT, false);
-    p.text(&media.artist, Rect::new(90.0, 47.0, 150.0, 20.0), 12.0, false, grey, Align::Left, TEXT, false);
+    p.text(&media.title, Rect::new(90.0, 24.0, 154.0, 24.0), 13.5, true, white, Align::Left, TEXT, false);
+    p.text(&media.artist, Rect::new(90.0, 47.0, 154.0, 20.0), 12.0, false, grey, Align::Left, TEXT, false);
     if media.length > 0.0 {
         let at = media.position();
-        p.bar(Rect::new(18.0, 90.0, w - 36.0, 4.0), (at / media.length) as f32, accent);
+        let bar = seek_bar();
+        let thickness = if hover == Some(Hit::Seek) { 7.0 } else { 4.0 };
+        p.bar(Rect::new(bar.x, 92.0 - thickness / 2.0, bar.w, thickness), (at / media.length) as f32, accent);
         p.text(&clock_time(at), Rect::new(18.0, 98.0, 40.0, 16.0), 10.0, false, grey, Align::Left, TEXT, false);
         p.text(&clock_time(media.length), Rect::new(w - 58.0, 98.0, 40.0, 16.0), 10.0, false, grey, Align::Right, TEXT, false);
     }
     for (hit, left) in CONTROLS {
         let r = control(left);
+        let hovered = hover == Some(hit);
         if hit == Hit::Play {
-            p.circle(r.x + 18.0, r.y + 18.0, 17.0, white);
+            p.circle(r.x + 18.0, r.y + 18.0, if hovered { 18.5 } else { 17.0 }, white);
             let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
             p.text(icon, r, 14.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
         } else {
+            if hovered {
+                p.circle(r.x + 18.0, r.y + 18.0, 17.0, rgba(0xffffff, 0.16));
+            }
             let icon = if hit == Hit::Previous { "\u{F8AC}" } else { "\u{F8AD}" };
             p.text(icon, r, 15.0, false, white, Align::Center, ICONS, false);
         }
@@ -141,24 +166,47 @@ fn system_rings(p: &Painter, stats: &Stats) {
     }
 }
 
+fn notes_card(p: &Painter, notes: &str) {
+    let (w, h) = SIZES[3];
+    let yellow = rgba(0xffd60a, 1.0);
+    let grey = rgba(GREY, 1.0);
+    let white = rgba(0xffffff, 1.0);
+    p.round(Rect::new(20.0, 18.0, 4.0, 14.0), 2.0, yellow);
+    p.text("Notes", Rect::new(32.0, 14.0, 180.0, 22.0), 13.0, true, yellow, Align::Left, TEXT, false);
+    p.text("\u{E70F}", Rect::new(w - 40.0, 14.0, 22.0, 22.0), 12.0, false, grey, Align::Center, ICONS, false);
+    if notes.trim().is_empty() {
+        p.text("Click to write a note.", Rect::new(20.0, 46.0, w - 40.0, h - 60.0), 13.0, false, grey, Align::Left, TEXT, true);
+    } else if notes.lines().any(|l| checkbox(l).is_some()) {
+        for (row, line) in notes.lines().take(5).enumerate() {
+            let y = 44.0 + row as f32 * LINE;
+            match checkbox(line) {
+                Some((done, text)) => {
+                    let square = Rect::new(20.0, y + 4.0, 14.0, 14.0);
+                    if done {
+                        p.round(square, 4.0, yellow);
+                        p.text("\u{E73E}", square, 10.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
+                    } else {
+                        p.outline(square, 4.0, grey);
+                    }
+                    p.text(text, Rect::new(42.0, y, w - 62.0, LINE), 13.0, false, if done { grey } else { white }, Align::Left, TEXT, false);
+                }
+                None => p.text(line, Rect::new(20.0, y, w - 40.0, LINE), 13.0, false, white, Align::Left, TEXT, false),
+            }
+        }
+    } else {
+        p.text(notes, Rect::new(20.0, 46.0, w - 40.0, h - 60.0), 13.0, false, white, Align::Left, TEXT, true);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, notes: &str, _seconds: f32) {
+pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, notes: &str, hover: Option<Hit>) {
     let (w, h) = SIZES[kind];
     p.offset(MARGIN, MARGIN);
     card(p, w, h);
     match kind {
         0 => calendar(p, now),
-        1 => now_playing(p, media, _seconds),
+        1 => now_playing(p, media, hover),
         2 => system_rings(p, stats),
-        _ => {
-            let yellow = rgba(0xffd60a, 1.0);
-            p.round(Rect::new(20.0, 18.0, 4.0, 14.0), 2.0, yellow);
-            p.text("Notes", Rect::new(32.0, 14.0, 180.0, 22.0), 13.0, true, yellow, Align::Left, TEXT, false);
-            p.text("\u{E70F}", Rect::new(w - 40.0, 14.0, 22.0, 22.0), 12.0, false, rgba(GREY, 1.0), Align::Center, ICONS, false);
-            let empty = notes.trim().is_empty();
-            let text = if empty { "Click to write a note." } else { notes };
-            let color = rgba(if empty { GREY } else { 0xffffff }, 1.0);
-            p.text(text, Rect::new(20.0, 46.0, w - 40.0, h - 60.0), 13.0, false, color, Align::Left, TEXT, true);
-        }
+        _ => notes_card(p, notes),
     }
 }

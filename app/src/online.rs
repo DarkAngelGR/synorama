@@ -1,6 +1,7 @@
-//! Weather and lyrics. Two things are ever sent: the rough position of the
-//! town typed in for the weather, and the title, artist and length of a song while its lyrics
-//! page is open. No account, no identifier, nothing about this PC.
+//! Weather, lyrics, the user's calendar and news of a newer version. What is ever sent: the rough
+//! position of the town typed in for the weather; the title, artist and length of a song while its
+//! lyrics page is open; the calendar link, to the server it belongs to; and once a day a question to
+//! GitHub for the newest version. No account, no identifier, nothing about this PC.
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,8 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Data::Json::*;
 use windows::Win32::Foundation::*;
+use crate::calendar::{self, Agenda, Event, Wall};
+use crate::install::{is_newer, numbers, VERSION};
 use crate::web::{self, encode, Url};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -52,9 +55,15 @@ pub enum Lyrics {
     Timed(Vec<(f64, String)>),
 }
 
+/// Where Synorama comes from.
+pub const PAGE: &str = "https://github.com/DarkAngelGR/synorama";
+
 enum Ask {
     Find(String),
     Forecast(Town),
+    /// The events behind this link, between two moments.
+    Calendar(String, Wall, Wall),
+    Newest,
 }
 
 enum Answer {
@@ -62,6 +71,8 @@ enum Answer {
     Weather(Weather),
     Trouble(&'static str),
     Lyrics(String, Lyrics),
+    Calendar(String, std::result::Result<Vec<Event>, &'static str>),
+    Newest(Option<String>),
 }
 
 #[derive(Default)]
@@ -79,6 +90,13 @@ pub struct Online {
     asked: Option<Instant>,
     fetched: Option<Instant>,
     answers: Arc<Mutex<Vec<Answer>>>,
+    pub agenda: Agenda,
+    calendar_link: String,
+    calendar_asked: Option<Instant>,
+    /// A newer version than this one, if there is.
+    pub newer: Option<String>,
+    /// How the last look for a newer version went.
+    pub looked: &'static str,
     weather_asks: Option<Sender<Ask>>,
     lyric_asks: Option<Sender<(String, String, f64)>>,
 }
@@ -107,6 +125,15 @@ impl Online {
         std::thread::spawn(move || {
             while let Ok(ask) = inbox.recv() {
                 let town = match ask {
+                    Ask::Calendar(link, from, to) => {
+                        let found = events(&link, from, to);
+                        tell(Answer::Calendar(link, found));
+                        continue;
+                    }
+                    Ask::Newest => {
+                        tell(Answer::Newest(newest().ok().flatten()));
+                        continue;
+                    }
                     Ask::Forecast(town) => Ok(town),
                     Ask::Find(name) => match find_town(&name) {
                         Ok(Some(town)) => {
@@ -151,6 +178,15 @@ impl Online {
                 }
                 Answer::Weather(w) => (self.weather, self.trouble, self.fetched) = (Some(w), "", Some(Instant::now())),
                 Answer::Trouble(why) => self.trouble = why,
+                // The link may have been changed meanwhile.
+                Answer::Calendar(link, _) if link != self.calendar_link => {}
+                Answer::Calendar(_, Ok(events)) => (self.agenda.events, self.agenda.known, self.agenda.trouble) = (events, true, ""),
+                Answer::Calendar(_, Err(why)) => self.agenda.trouble = why,
+                Answer::Newest(None) => self.looked = "Could not ask GitHub. Try again later",
+                Answer::Newest(Some(version)) => {
+                    self.looked = "This is the newest version";
+                    self.newer = Some(version).filter(|v| is_newer(v, VERSION));
+                }
                 Answer::Lyrics(key, found) => {
                     if key == self.lyrics_for {
                         self.lyrics = found.clone();
@@ -185,6 +221,31 @@ impl Online {
         if self.asked.is_none_or(|t| t.elapsed() > wait) {
             self.asked = Some(Instant::now());
             let _ = asks.send(Ask::Forecast(town.clone()));
+        }
+    }
+
+    /// Uses another calendar, or none.
+    pub fn set_calendar(&mut self, link: &str) {
+        (self.calendar_link, self.calendar_asked) = (link.into(), None);
+        self.agenda = Agenda::new(!link.is_empty());
+    }
+
+    /// Reads the calendar again every half hour, or after five minutes if the last try failed.
+    pub fn keep_calendar(&mut self, now: Wall) {
+        let Some(asks) = self.weather_asks.as_ref().filter(|_| self.agenda.on) else { return };
+        let wait = Duration::from_secs(if self.agenda.trouble.is_empty() { 1800 } else { 300 });
+        if self.calendar_asked.is_none_or(|t| t.elapsed() > wait) {
+            self.calendar_asked = Some(Instant::now());
+            // Back to the start of this month, for the calendar widget.
+            let _ = asks.send(Ask::Calendar(self.calendar_link.clone(), now - 32 * calendar::DAY, now + 62 * calendar::DAY));
+        }
+    }
+
+    /// Asks GitHub what the newest version is.
+    pub fn look_for_newer(&mut self) {
+        self.looked = "Asking GitHub...";
+        if let Some(asks) = &self.weather_asks {
+            let _ = asks.send(Ask::Newest);
         }
     }
 
@@ -260,6 +321,41 @@ fn get(host: &str, path: &str) -> Result<Option<String>> {
         (200, bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         (404, _) => Ok(None),
         _ => Err(E_FAIL.into()),
+    }
+}
+
+fn newest() -> Result<Option<String>> {
+    let Some(text) = get("api.github.com", "/repos/DarkAngelGR/synorama/releases/latest")? else { return Ok(None) };
+    // Only ever shown if it looks like a version number.
+    Ok(Some(string(&JsonObject::Parse(&HSTRING::from(text))?, "tag_name").trim_start_matches('v').to_string()).filter(|v| numbers(v).is_some()))
+}
+
+/// A calendar link in its parts, or what is wrong with it. "webcal" is another way to write "https".
+pub fn calendar_link(typed: &str) -> std::result::Result<(Url, String), &'static str> {
+    let typed = typed.trim();
+    let text = match typed.split_once("://") {
+        Some((kind, rest)) if kind.eq_ignore_ascii_case("webcal") || kind.eq_ignore_ascii_case("webcals") => format!("https://{rest}"),
+        Some(_) => typed.to_string(),
+        None => format!("https://{typed}"),
+    };
+    const ODD: &str = "That does not look like a link. It should start with https:// and usually ends with .ics";
+    let start = text.find("://").ok_or(ODD)? + 3;
+    let end = text[start..].find(['/', '?']).map_or(text.len(), |at| start + at);
+    let path = text[end..].split('#').next().unwrap_or("");
+    let url = Url::parse(&text[..end]).filter(|u| u.secure || !u.exposed()).ok_or(ODD)?;
+    if !path.starts_with('/') || path.len() > 2000 || !path.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ODD);
+    }
+    Ok((url, path.to_string()))
+}
+
+fn events(link: &str, from: Wall, to: Wall) -> std::result::Result<Vec<Event>, &'static str> {
+    let (url, path) = calendar_link(link)?;
+    match web::send(w!("GET"), &url, &path, "", None, 25, 20_000_000) {
+        Ok((200, bytes)) => calendar::read(&String::from_utf8_lossy(&bytes), from, to, calendar::here).ok_or("That link is not a calendar. Look for one that ends with .ics"),
+        Ok((300..=399, _)) => Err("That link leads somewhere else. Copy the .ics link itself"),
+        Ok((401 | 403 | 404 | 410, _)) => Err("The calendar is not at that link any more"),
+        _ => Err("Could not reach your calendar"),
     }
 }
 
@@ -487,6 +583,18 @@ mod tests {
         assert_eq!(o.degrees(10.0), "50°");
     }
 
+    #[test]
+    fn calendar_links_are_checked() {
+        let t = |s: &str| calendar_link(s).map(|(u, p)| format!("{}{p}", u.text()));
+        assert_eq!(t(" webcal://p1-caldav.icloud.com/published/2/abc ").unwrap(), "https://p1-caldav.icloud.com/published/2/abc");
+        assert_eq!(t("https://calendar.google.com/calendar/ical/me%40example.com/private-1a/basic.ics").unwrap(), "https://calendar.google.com/calendar/ical/me%40example.com/private-1a/basic.ics");
+        assert_eq!(t("example.com/c.ics?key=a+b,c&x=1#top").unwrap(), "https://example.com/c.ics?key=a+b,c&x=1");
+        assert_eq!(t("http://nas/cal.ics").unwrap(), "http://nas/cal.ics");
+        for bad in ["", "hello", "http://example.com/a.ics", "file:///c:/a.ics", "https://a.com/b c.ics", "https://me@a.com/b.ics", "https://a.com/\r\nX: y", "https://"] {
+            assert!(t(bad).is_err(), "{bad}");
+        }
+    }
+
     /// Talks to the real services, about a well known place and song.
     #[test]
     #[ignore]
@@ -500,5 +608,10 @@ mod tests {
         let Lyrics::Timed(lines) = find_lyrics("Queen - Bohemian Rhapsody (Official Video)", "Queen", 354.0).unwrap() else { panic!("no timed lyrics") };
         println!("{} timed lines", lines.len());
         assert_eq!(find_lyrics("qqzzxxy no such song", "nobody qqzz", 100.0).unwrap(), Lyrics::Missing);
+        println!("newest version: {:?}", newest().unwrap());
+        // Google's public list of holidays.
+        let holidays = events("https://calendar.google.com/calendar/ical/en.usa%23holiday%40group.v.calendar.google.com/public/basic.ics", 20_819 * calendar::DAY, 20_880 * calendar::DAY).unwrap();
+        println!("{} holidays, first {:?}", holidays.len(), holidays.first());
+        assert!(!holidays.is_empty());
     }
 }

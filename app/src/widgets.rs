@@ -1,5 +1,6 @@
 ﻿//! Desktop widgets: calendar, now playing, system and notes.
 //! Coordinates are relative to the card; the window is larger by MARGIN for the shadow.
+use crate::calendar::{self, Agenda};
 use crate::draw::*;
 use crate::island::{clock_time, DAYS, MONTHS};
 use crate::system::{Media, Stats};
@@ -65,11 +66,11 @@ fn days_in(month: u16, year: u16) -> u16 {
 fn card(p: &Painter, w: f32, h: f32) {
     let r = Rect::new(0.0, 0.0, w, h);
     p.shadow(r, 24.0, MARGIN as i32 - 3);
-    p.gradient(r, 24.0, rgba(0x2a2a30, 0.90), rgba(0x121215, 0.93));
+    p.gradient(r, 24.0, rgba(pick(0x2a2a30, 0xffffff), 0.90), rgba(pick(0x121215, 0xeeeef2), 0.93));
     p.outline(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 24.0, rgba(0xffffff, 0.11));
 }
 
-fn calendar(p: &Painter, now: &SYSTEMTIME) {
+fn month(p: &Painter, now: &SYSTEMTIME, agenda: &Agenda) {
     let white = rgba(0xffffff, 1.0);
     let grey = rgba(GREY, 1.0);
     let red = rgba(0xff453a, 1.0);
@@ -92,10 +93,15 @@ fn calendar(p: &Painter, now: &SYSTEMTIME) {
     let (previous_month, previous_year) = if now.wMonth == 1 { (12, now.wYear - 1) } else { (now.wMonth - 1, now.wYear) };
     let previous_days = days_in(previous_month, previous_year);
     let rows = (first + days).div_ceil(7);
+    let moment = calendar::wall(now);
+    let next = agenda.next(moment);
+    // The next event takes a little of the room.
+    let (room, size) = if next.is_some() { (160.0, 12.0) } else { (196.0, 14.0) };
+    let first_day = moment.div_euclid(calendar::DAY) - (now.wDay as i64 - 1);
     for slot in 0..rows * 7 {
         let (col, row) = ((slot % 7) as f32, (slot / 7) as f32);
         // Five-week months get roomier rows than six-week ones.
-        let r = Rect::new(left + col * cell, 94.0 + row * (196.0 / rows as f32), cell, 28.0);
+        let r = Rect::new(left + col * cell, 94.0 + row * (room / rows as f32), cell, 2.0 * size);
         let (number, color, today) = if slot < first {
             (previous_days - first + slot + 1, rgba(0xffffff, 0.22), false)
         } else if slot >= first + days {
@@ -106,10 +112,22 @@ fn calendar(p: &Painter, now: &SYSTEMTIME) {
             (day, if weekend { grey } else { white }, day == now.wDay)
         };
         if today {
-            p.circle(r.x + cell / 2.0, r.y + 14.0, 14.0, red);
+            p.circle(r.x + cell / 2.0, r.y + size, size, red);
         }
-        let color = if today { white } else { color };
-        p.text(&number.to_string(), r, 12.0, today, color, Align::Center, TEXT, false);
+        let color = if today { rgba(ALWAYS_WHITE, 1.0) } else { color };
+        if slot >= first && slot < first + days && agenda.busy(first_day + (slot - first) as i64) {
+            p.circle(r.x + cell / 2.0, r.y + 2.0 * size - 2.0, 1.7, if today { color } else { rgba(0x0a84ff, 1.0) });
+        }
+        p.text(&number.to_string(), r, if size < 14.0 { 11.5 } else { 12.0 }, today, color, Align::Center, TEXT, false);
+    }
+    if let Some(e) = next {
+        let r = Rect::new(14.0, 260.0, 232.0, 32.0);
+        p.round(r, 10.0, rgba(0xffffff, 0.07));
+        p.round(Rect::new(r.x + 9.0, r.y + 8.0, 3.0, 16.0), 1.5, rgba(0x0a84ff, 1.0));
+        let when = e.when(moment);
+        let wide = p.measure(&when, 11.5, false) + 4.0;
+        p.text(&when, Rect::new(r.x + r.w - 10.0 - wide, r.y, wide, r.h), 11.5, false, grey, Align::Right, TEXT, false);
+        p.text(&e.title, Rect::new(r.x + 20.0, r.y, r.w - 36.0 - wide, r.h), 12.0, true, white, Align::Left, TEXT, false);
     }
 }
 
@@ -142,7 +160,7 @@ fn now_playing(p: &Painter, media: &Media, hover: Option<Hit>) {
         if hit == Hit::Play {
             p.circle(r.x + 18.0, r.y + 18.0, if hovered { 18.5 } else { 17.0 }, white);
             let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
-            p.text(icon, r, 14.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
+            p.text(icon, r, 14.0, false, rgba(pick(0x000000, ALWAYS_WHITE), 1.0), Align::Center, ICONS, false);
         } else {
             if hovered {
                 p.circle(r.x + 18.0, r.y + 18.0, 17.0, rgba(0xffffff, 0.16));
@@ -199,12 +217,12 @@ fn notes_card(p: &Painter, notes: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, notes: &str, hover: Option<Hit>) {
+pub fn draw(p: &Painter, kind: usize, media: &Media, stats: &Stats, now: &SYSTEMTIME, agenda: &Agenda, notes: &str, hover: Option<Hit>) {
     let (w, h) = SIZES[kind];
     p.offset(MARGIN, MARGIN);
     card(p, w, h);
     match kind {
-        0 => calendar(p, now),
+        0 => month(p, now, agenda),
         1 => now_playing(p, media, hover),
         2 => system_rings(p, stats),
         _ => notes_card(p, notes),

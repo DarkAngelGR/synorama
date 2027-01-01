@@ -32,9 +32,11 @@ SOFTWARE
 
 ## Services
 
-The program does not contain these, but asks them for what it shows. Lyrics are on at first and can be turned off under Settings > Online; weather starts when you choose a town, posters when you connect Radarr or Sonarr.
+The program does not contain these, but asks them for what it shows. Lyrics and new versions are asked about at the first start; weather starts when you choose a town, posters when you connect Radarr or Sonarr.
 
 - Weather and town search: [Open-Meteo](https://open-meteo.com) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+- Events: the calendar whose link you paste.
+- New versions: [GitHub](https://github.com).
 - Lyrics: [LRCLIB](https://lrclib.net).
 - Posters: [TMDB](https://www.themoviedb.org) and [TheTVDB](https://thetvdb.com). Synorama is not endorsed or certified by either.
 

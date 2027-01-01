@@ -144,6 +144,8 @@ pub struct Media {
     pub art: Option<IWICBitmapSource>,
     /// The art shrunk to a few pixels; stretched back up it reads as a blur.
     pub blur: Option<IWICBitmapSource>,
+    /// The colour the user chose, instead of the one from the cover.
+    pub chosen: Option<u32>,
 }
 
 impl Media {
@@ -200,6 +202,7 @@ impl Media {
             length: 0.0,
             art: None,
             blur: None,
+            chosen: None,
         }
     }
 
@@ -213,7 +216,7 @@ impl Media {
         });
         let (accent, blur) = (accent_of(&art), blur.collect());
         let new = Snapshot { version: 1, art_version: 1, title: "Harbour Lights".into(), artist: "The Night Trains".into(), playing: true, length: 214.0, position: 83.0, art: Some(Arc::new(art)), blur: Some(Arc::new(blur)), accent, ..Default::default() };
-        let mut media = Media { shared: Arc::new(Mutex::new(new)), commands: channel().0, seen: Snapshot::default(), title: String::new(), artist: String::new(), playing: false, length: 0.0, art: None, blur: None };
+        let mut media = Media { shared: Arc::new(Mutex::new(new)), commands: channel().0, seen: Snapshot::default(), title: String::new(), artist: String::new(), playing: false, length: 0.0, art: None, blur: None, chosen: None };
         media.refresh(f);
         media
     }
@@ -223,7 +226,7 @@ impl Media {
     }
 
     pub fn accent(&self) -> u32 {
-        self.seen.accent.unwrap_or(0x0a84ff)
+        crate::draw::readable(self.chosen.or(self.seen.accent).unwrap_or(0x0a84ff), crate::draw::light())
     }
 
     pub fn position(&self) -> f64 {
@@ -527,4 +530,12 @@ pub fn screen_state() -> (bool, bool) {
         let _ = EnumWindows(Some(find_maximized), LPARAM(&mut covered as *mut bool as isize));
         (false, covered)
     }
+}
+
+/// The look chosen in Windows' own settings.
+pub fn windows_is_light() -> bool {
+    use windows::Win32::System::Registry::*;
+    let (mut value, mut size) = (0u32, 4u32);
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size)).is_ok() && value == 1 }
 }

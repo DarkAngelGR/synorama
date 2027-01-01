@@ -3,7 +3,7 @@ use crate::draw::{Factories, Rect, Surface};
 use crate::island::{self, Island};
 use crate::pages::{Extras, Page};
 use crate::system::{Media, Stats};
-use crate::{library, mixer, online, scenes, settings, widgets, Config};
+use crate::{calendar, draw, library, mixer, online, scenes, settings, widgets, Config};
 use windows::core::*;
 use windows::Win32::Foundation::SYSTEMTIME;
 
@@ -81,7 +81,8 @@ pub fn make(folder: &std::path::Path) -> Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(400));
     stats.refresh();
     let time = SYSTEMTIME { wYear: 2027, wMonth: 1, wDayOfWeek: 5, wDay: 1, wHour: 20, wMinute: 24, ..Default::default() };
-    let extras = extras();
+    let mut extras = extras();
+    extras.online.agenda = calendar::Agenda::sample(calendar::wall(&time));
     let px = |v: f32| (v * SCALE).round() as i32;
 
     let pill = |page: Page, open: bool| -> Result<Vec<u32>> {
@@ -101,13 +102,13 @@ pub fn make(folder: &std::path::Path) -> Result<()> {
     let widget = |kind: usize| -> Result<Vec<u32>> {
         let (w, h) = widgets::SIZES[kind];
         let s = Surface::new(&f, px(w + 2.0 * widgets::MARGIN), px(h + 2.0 * widgets::MARGIN), SCALE)?;
-        s.paint(&f, |p| widgets::draw(p, kind, &media, &stats, &time, "- [x] water the plants\n- [ ] call grandma\n- [ ] film night, Friday", None));
+        s.paint(&f, |p| widgets::draw(p, kind, &media, &stats, &time, &extras.online.agenda, "- [x] water the plants\n- [ ] call grandma\n- [ ] film night, Friday", None));
         Ok(s.pixels())
     };
     let window = |section: usize| -> Result<Vec<u32>> {
         let config = Config::load(1920, 1.0);
         let view = settings::View { section, stills: settings::stills(&f, SCALE), ..Default::default() };
-        let facts = settings::Facts { config: &config, startup: true, keys_ok: [true; 2], accent: media.accent(), library: &extras.library };
+        let facts = settings::Facts { config: &config, startup: true, keys_ok: [true; 2], accent: media.accent(), library: &extras.library, newer: None, looked: "", installed: true, calendar: "" };
         let s = Surface::new(&f, px(settings::W + 2.0 * settings::MARGIN), px(settings::H + 2.0 * settings::MARGIN), SCALE)?;
         s.paint(&f, |p| settings::draw(p, &view, &facts));
         Ok(s.pixels())
@@ -122,15 +123,23 @@ pub fn make(folder: &std::path::Path) -> Result<()> {
     c.save(&folder.join("desktop.bmp"))?;
 
     let mut c = Canvas::new(1, 960.0, 800.0);
-    for (i, page) in [Page::Lyrics, Page::Weather, Page::Sound, Page::Clipboard, Page::Timer, Page::Library].into_iter().enumerate() {
+    for (i, page) in [Page::Lyrics, Page::Weather, Page::Sound, Page::Clipboard, Page::Agenda, Page::Library].into_iter().enumerate() {
         c.place(&pill(page, true)?, island_w, 26.0 + (i % 2) as f32 * 468.0, 18.0 + (i / 2) as f32 * 258.0);
     }
     c.save(&folder.join("pages.bmp"))?;
 
-    for (name, section, scene) in [("wallpapers", 1, 3), ("taskbar", 3, 2)] {
+    for (name, section, scene) in [("wallpapers", settings::WALLPAPER, 3), ("taskbar", settings::TASKBAR, 2)] {
         let mut c = Canvas::new(scene, 800.0, 540.0);
         c.place(&window(section)?, px(settings::W + 2.0 * settings::MARGIN), 66.0, 36.0);
         c.save(&folder.join(format!("{name}.bmp")))?;
     }
+
+    // The light look, with the same things in it.
+    draw::set_light(true);
+    let mut c = Canvas::new(1, 1216.0, 360.0);
+    c.place(&pill(Page::Home, true)?, island_w, 8.0, 64.0);
+    c.place(&pill(Page::Agenda, true)?, island_w, 432.0, 64.0);
+    c.place(&widget(0)?, px(widgets::SIZES[0].0 + 2.0 * widgets::MARGIN), 892.0, 14.0);
+    c.save(&folder.join("light.bmp"))?;
     Ok(())
 }

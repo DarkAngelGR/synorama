@@ -1,21 +1,19 @@
 //! The small window that asks for a server's address and key.
 use crate::library::NAMES;
+use crate::paper;
 use std::cell::Cell;
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const PAPER: COLORREF = COLORREF(0x001c1818);
-const FIELD: COLORREF = COLORREF(0x00302a2a);
 const ADDRESS: i32 = 10;
 const KEY: i32 = 11;
 
 thread_local! {
     static WINDOW: Cell<(isize, usize)> = const { Cell::new((0, 0)) };
-    static PAPERS: Cell<(isize, isize, isize)> = const { Cell::new((0, 0, 0)) };
+    static FONT: Cell<isize> = const { Cell::new(0) };
 }
 
 fn window() -> Option<HWND> {
@@ -31,12 +29,10 @@ pub fn handles(message: &MSG) -> bool {
 pub fn register() {
     unsafe {
         let font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
-        let (paper, field) = (CreateSolidBrush(PAPER), CreateSolidBrush(FIELD));
-        PAPERS.set((paper.0 as isize, field.0 as isize, font.0 as isize));
+        FONT.set(font.0 as isize);
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: paper,
             lpszClassName: w!("SynoramaConnect"),
             ..Default::default()
         };
@@ -54,11 +50,10 @@ pub fn open(which: usize, address: &str, has_key: bool) {
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let title = HSTRING::from(format!("Connect to {}", NAMES[which]));
         let Ok(window) = CreateWindowExW(WS_EX_TOPMOST, w!("SynoramaConnect"), &title, style, x, y, w, h, None, None, None, None) else { return };
-        let dark = BOOL(1);
-        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), 4);
+        paper::title_bar(window);
         let part = |class: PCWSTR, text: &str, style: WINDOW_STYLE, (x, y, w, h): (i32, i32, i32, i32), id: i32| {
             let made = CreateWindowExW(Default::default(), class, &HSTRING::from(text), WS_CHILD | WS_VISIBLE | style, x, y, w, h, Some(window), Some(HMENU(id as isize as _)), None, None).ok()?;
-            SendMessageW(made, WM_SETFONT, Some(WPARAM(PAPERS.get().2 as usize)), Some(LPARAM(1)));
+            SendMessageW(made, WM_SETFONT, Some(WPARAM(FONT.get() as usize)), Some(LPARAM(1)));
             Some(made)
         };
         let port = [7878, 8989][which];
@@ -86,13 +81,9 @@ pub fn open(which: usize, address: &str, has_key: bool) {
 extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-                let dc = HDC(wparam.0 as _);
-                let edit = msg == WM_CTLCOLOREDIT;
-                SetTextColor(dc, COLORREF(if edit { 0x00ffffff } else { 0x00c0c0c0 }));
-                SetBkColor(dc, if edit { FIELD } else { PAPER });
-                return LRESULT(if edit { PAPERS.get().1 } else { PAPERS.get().0 });
-            }
+            WM_ERASEBKGND => return paper::erase(hwnd, wparam),
+            WM_CTLCOLOREDIT => return paper::control(wparam, true, false),
+            WM_CTLCOLORSTATIC => return paper::control(wparam, false, true),
             // 1 = Enter or the button, 2 = Escape
             WM_COMMAND if wparam.0 & 0xffff == 1 => {
                 let read = |id: i32| {

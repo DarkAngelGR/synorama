@@ -1,13 +1,15 @@
 //! Synorama: island, desktop widgets and live wallpaper. No admin, no injection.
-//! The network is used only by online.rs (weather, lyrics) and library.rs (your own servers).
+//! The network is used only by online.rs (weather, lyrics, calendar, new versions) and library.rs (your own servers).
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod calendar;
 mod clip;
 mod clock;
 mod config;
 mod connect;
 mod draw;
+mod install;
 mod engine;
 mod island;
 mod keys;
@@ -17,6 +19,7 @@ mod mixer;
 mod notes;
 mod online;
 mod pages;
+mod paper;
 mod pictures;
 mod power;
 mod scenes;
@@ -78,6 +81,7 @@ const REST: usize = 9; // a game has been up for a while
 const COPY: usize = 10; // the smaller copy is taking long: play the original meanwhile
 const CLEAR: usize = 12;
 const BACK: usize = 11; // return to the window the keyboard came from
+const LOOK: usize = 13; // Windows changed its colours
 const LAYOUT: usize = 7; // apply a screen change once things are quiet
 
 const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
@@ -107,6 +111,7 @@ enum After {
     Paste(String),
     DragOut(Vec<std::path::PathBuf>),
     AskTown,
+    AskCalendar,
     /// Let the user type into the island.
     Keyboard,
     Servers,
@@ -178,6 +183,9 @@ struct App {
     keys_live: [Option<keys::Key>; 2],
     keys_ok: [bool; 2],
     settings: Option<settings::Window>,
+    /// This is the installed copy, and whether a click on the last message opens the download page.
+    installed: bool,
+    offers_page: std::cell::Cell<bool>,
 }
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -198,6 +206,7 @@ impl App {
         let time = now();
         let seconds = self.started.elapsed().as_secs_f32();
         self.extras.online.at = self.media.position();
+        self.extras.online.agenda.now = calendar::wall(&time);
         let (island, media, extras, stats) = (&self.island, &self.media, &self.extras, &self.stats);
         self.island_surface.paint(&self.f, |p| island.draw(p, media, extras, stats, &time, seconds));
         self.behind = self.island.bars(&self.media).map(|area| self.island_surface.behind(area));
@@ -233,7 +242,7 @@ impl App {
             if self.config.widget_on[kind] {
                 let (media, stats, notes) = (&self.media, &self.stats, &self.notes);
                 let hover = self.widget_hover.filter(|(k, _)| *k == kind).map(|(_, h)| h);
-                w.surface.paint(&self.f, |p| widgets::draw(p, kind, media, stats, &time, notes, hover));
+                w.surface.paint(&self.f, |p| widgets::draw(p, kind, media, stats, &time, &self.extras.online.agenda, notes, hover));
                 w.surface.present(w.hwnd);
             }
         }
@@ -519,6 +528,12 @@ impl App {
                 self.extras.mixer.refresh();
             }
             self.extras.online.keep_fresh();
+            let moment = calendar::wall(&now());
+            self.extras.online.keep_calendar(moment);
+            if let Some(text) = self.extras.online.agenda.due(moment).filter(|_| self.config.remind) {
+                self.island.say_longer(mixer::Notice { icon: "\u{E787}", text });
+            }
+            self.look_for_newer(moment.div_euclid(calendar::DAY));
             self.refresh_library();
             self.show_outside();
             self.paint_settings();
@@ -664,7 +679,49 @@ impl App {
         self.sync_timers();
     }
 
+    /// How large the island's pixels are: the screen's scaling times the size the user likes.
+    fn island_scale(&self) -> f32 {
+        self.scale * config::ISLAND[self.config.size.min(2)].1
+    }
+
+    /// Takes the theme and accent colour from the settings, and from Windows where they say so.
+    fn use_look(&mut self) {
+        let light = match self.config.theme {
+            0 => false,
+            1 => true,
+            _ => system::windows_is_light(),
+        };
+        draw::set_light(light);
+        self.media.chosen = taskbar::colour_value(&self.config.accent);
+    }
+
+    fn look_changed(&mut self) {
+        self.use_look();
+        self.paint_island();
+        self.paint_widgets();
+        self.paint_settings();
+    }
+
+    /// Once a day, if the user agreed.
+    fn look_for_newer(&mut self, today: i64) {
+        if self.config.updates && self.config.welcomed && self.config.checked != today {
+            self.config.checked = today;
+            self.config.save();
+            self.extras.online.look_for_newer();
+        }
+    }
+
+    /// Says once that there is a newer version.
+    fn tell_newer(&mut self) {
+        let Some(version) = self.extras.online.newer.clone().filter(|v| *v != self.config.told) else { return };
+        self.balloon(&format!("Version {version} is ready. Click here to see it."));
+        self.offers_page.set(true);
+        self.config.told = version;
+        self.config.save();
+    }
+
     fn balloon(&self, message: &str) {
+        self.offers_page.set(false);
         let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.main, uID: 1, uFlags: NIF_INFO, ..Default::default() };
         let fill = |slot: &mut [u16], text: &str| {
             let end = slot.len() - 1;
@@ -748,15 +805,19 @@ impl App {
         let changed = screen != self.screen || scale != self.scale;
         (self.scale, self.screen) = (scale, screen);
         let px = |v: f32| (v * scale).round() as i32;
+        let island = self.island_scale();
+        let (iw, ih) = ((island::WIDTH * island).round() as i32, (island::HEIGHT * island).round() as i32);
+        if (self.island_surface.w, self.island_surface.h) != (iw, ih) || changed {
+            if let Ok(s) = Surface::new(&self.f, iw, ih, island) {
+                self.island_surface = s;
+            }
+        }
         if changed {
             // It would be the wrong size. Posted, because the app is busy here.
             if let Some(s) = &self.settings {
                 unsafe {
                     let _ = PostMessageW(Some(s.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
-            }
-            if let Ok(s) = Surface::new(&self.f, px(island::WIDTH), px(island::HEIGHT), scale) {
-                self.island_surface = s;
             }
             for kind in 0..self.widgets.len() {
                 let m = 2.0 * widgets::MARGIN;
@@ -769,7 +830,6 @@ impl App {
             self.set_wallpaper(self.config.wallpaper);
         }
         // Under the taskbar, if that is at the top.
-        let (iw, ih) = (px(island::WIDTH), px(island::HEIGHT));
         unsafe {
             let _ = SetWindowPos(self.island_hwnd, None, (screen.0 - iw) / 2, work_area(screen).top, iw, ih, SWP_NOACTIVATE | SWP_NOZORDER);
         }
@@ -900,6 +960,7 @@ impl App {
             Reset => self.island.clock.reset(),
             Units => self.switch_units(),
             Town => return After::AskTown,
+            Calendar => return After::AskCalendar,
             LibraryView(view) => self.show_library(view),
             Found(i) => self.extras.library.picked = i,
             Request => self.extras.library.request(),
@@ -1094,7 +1155,77 @@ fn choose_quality(owner: HWND, which: usize) {
 
 fn ask_town() {
     let now = with_app(|a| a.extras.online.town.as_ref().map(|t| t.name.clone())).flatten();
-    town::open(&now.unwrap_or_default());
+    town::open(town::What::Town, &now.unwrap_or_default());
+}
+
+fn ask_calendar() {
+    let now = with_app(|a| library::unseal(&a.config.calendar)).flatten();
+    town::open(town::What::Calendar, &now.unwrap_or_default());
+}
+
+/// Called by the calendar window when Enter is pressed. Nothing typed turns it off.
+pub fn calendar_typed(link: &str) -> std::result::Result<(), &'static str> {
+    let sealed = if link.is_empty() {
+        String::new()
+    } else {
+        online::calendar_link(link)?;
+        library::seal(link).ok_or("Windows could not store the link safely, so it was not saved.")?
+    };
+    with_app(|a| {
+        a.config.calendar = sealed;
+        a.config.save();
+        a.extras.online.set_calendar(link);
+        a.extras.online.keep_calendar(calendar::wall(&now()));
+        a.paint_island();
+        a.paint_widgets();
+        a.paint_settings();
+    });
+    Ok(())
+}
+
+/// The first page has been answered.
+pub fn welcomed(w: settings::Welcome) {
+    let [install, startup, lyrics, clipboard, updates] = w.on;
+    let main = with_app(|a| {
+        let c = &mut a.config;
+        (c.lyrics, c.clipboard, c.updates, c.welcomed) = (lyrics, clipboard, updates, true);
+        c.save();
+        (a.extras.online.lyrics_on, a.extras.clips_on) = (lyrics, clipboard);
+        a.main
+    });
+    let Some(main) = main else { return };
+    if install && w.can_install {
+        install_here(main, startup);
+        return;
+    }
+    if startup {
+        set_start_with_windows(std::env::current_exe().ok().as_deref());
+    }
+    with_app(|a| a.balloon("Synorama is ready. Point at the top of the screen, or right-click its tray icon."));
+}
+
+/// Installs this copy, then lets the installed one take over.
+fn install_here(main: HWND, startup: bool) {
+    match install::install() {
+        Ok(program) => {
+            if startup {
+                set_start_with_windows(Some(&program));
+            }
+            if install::start(&program, "--installed") {
+                unsafe {
+                    let _ = DestroyWindow(main);
+                }
+            }
+        }
+        Err(why) => {
+            config::log(&why);
+            install::say(&format!("{why}\n\nSynorama keeps running from where it is."), MB_OK | MB_ICONWARNING);
+        }
+    }
+}
+
+fn open_page() {
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(format!("{}/releases/latest", online::PAGE)), None, None, SW_SHOWNORMAL) };
 }
 
 /// Does the part of a click or drag that must happen while the app is free.
@@ -1102,6 +1233,7 @@ fn finish(hwnd: HWND, after: After) {
     match after {
         After::Nothing => {}
         After::AskTown => ask_town(),
+        After::AskCalendar => ask_calendar(),
         After::Keyboard => bring_island(),
         After::Servers => settings::open_at(settings::MEDIA),
         After::Copy(text) => {
@@ -1206,7 +1338,7 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_MOUSEMOVE => {
             let mut after = After::Nothing;
             with_app(|a| {
-                let (x, y) = point(lparam, a.scale);
+                let (x, y) = point(lparam, a.island_scale());
                 if !a.tracking {
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                     unsafe {
@@ -1264,7 +1396,7 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_LBUTTONDOWN => {
             let (mut after, mut holding) = (After::Nothing, false);
             with_app(|a| {
-                let (x, y) = point(lparam, a.scale);
+                let (x, y) = point(lparam, a.island_scale());
                 if !a.island.open {
                     a.open_island();
                     a.paint_island();
@@ -1496,18 +1628,15 @@ extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     LRESULT(0)
 }
 
-fn command_line() -> String {
-    std::env::current_exe().map(|p| format!("\"{}\"", p.display())).unwrap_or_default()
-}
-
 fn starts_with_windows() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Synorama"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
-fn set_start_with_windows(on: bool) {
+/// Starts this program at every sign-in, or none.
+fn set_start_with_windows(program: Option<&std::path::Path>) {
     unsafe {
-        if on {
-            let value: Vec<u16> = command_line().encode_utf16().chain([0]).collect();
+        if let Some(program) = program {
+            let value: Vec<u16> = format!("\"{}\"", program.display()).encode_utf16().chain([0]).collect();
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Synorama"), REG_SZ.0, Some(value.as_ptr().cast()), (value.len() * 2) as u32);
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Synorama"));
@@ -1754,6 +1883,64 @@ fn command(owner: HWND, chosen: usize) {
             });
         }
         id::TOWN => ask_town(),
+        id::CALENDAR => ask_calendar(),
+        id::REMIND => {
+            with_app(|a| {
+                a.config.remind = !a.config.remind;
+                a.config.save();
+            });
+        }
+        id::UPDATES => {
+            with_app(|a| {
+                a.config.updates = !a.config.updates;
+                a.config.save();
+            });
+        }
+        id::VERSION => {
+            let Some((newer, installed, main)) = with_app(|a| (a.extras.online.newer.is_some(), a.installed, a.main)) else { return };
+            if newer {
+                open_page();
+            } else if installed {
+                with_app(|a| a.extras.online.look_for_newer());
+            } else if install::say("Install Synorama?\n\nIt is copied to your apps folder, added to the Start menu and to Windows' list of apps. Your settings stay as they are.", MB_YESNO | MB_ICONQUESTION) {
+                install_here(main, starts_with_windows());
+            }
+        }
+        id::THEME | id::SIZE => {
+            let now = with_app(|a| if chosen == id::THEME { a.config.theme } else { a.config.size }).unwrap_or(0);
+            let names: Vec<&str> = if chosen == id::THEME { settings::THEMES.to_vec() } else { config::ISLAND.iter().map(|s| s.0).collect() };
+            let entries = names.iter().enumerate().map(|(i, n)| (n.to_string(), i == now)).collect();
+            let Some((_, i)) = choose(owner, &[("", entries)]) else { return };
+            with_app(|a| {
+                if chosen == id::THEME {
+                    a.config.theme = i;
+                } else {
+                    a.config.size = i;
+                    a.relayout();
+                }
+                a.config.save();
+                a.look_changed();
+            });
+        }
+        id::ACCENT => {
+            let now = with_app(|a| a.config.accent.clone()).unwrap_or_default();
+            let known = taskbar::COLOURS.iter().any(|c| c.1 == now);
+            let mut entries: Vec<_> = taskbar::COLOURS.iter().map(|c| (settings::accent_name(c.1), c.1 == now)).collect();
+            entries.push(("Custom...".into(), !known));
+            let Some((_, i)) = choose(owner, &[("", entries)]) else { return };
+            let picked = match taskbar::COLOURS.get(i) {
+                Some(c) => c.1.to_string(),
+                None => match pick_colour(owner, taskbar::colour_value(&now).unwrap_or(0x1e66d0)) {
+                    Some(c) => format!("{c:06x}"),
+                    None => return,
+                },
+            };
+            with_app(|a| {
+                a.config.accent = picked;
+                a.config.save();
+                a.look_changed();
+            });
+        }
         id::SETTINGS => settings::open(),
         320 | 321 => {
             let which = chosen - id::SERVER;
@@ -1815,7 +2002,10 @@ fn command(owner: HWND, chosen: usize) {
                 a.show_widgets();
             });
         }
-        id::STARTUP => set_start_with_windows(!starts_with_windows()),
+        id::STARTUP => {
+            let program = std::env::current_exe().ok().filter(|_| !starts_with_windows());
+            set_start_with_windows(program.as_deref());
+        }
         id::QUIT => unsafe {
             if let Some(main) = with_app(|a| a.main) {
                 let _ = DestroyWindow(main);
@@ -1877,6 +2067,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 if a.extras.online.collect() {
                     a.save_town();
                 }
+                a.tell_newer();
+                a.paint_settings();
                 // Say so if a typed town could not be found and the page is not open to show it.
                 if !a.extras.online.trouble.is_empty() && a.extras.online.town.is_none() && !a.island.open {
                     a.balloon(a.extras.online.trouble);
@@ -1892,6 +2084,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
         }
         WM_TIMER if wparam.0 == BACK => go_back_step(),
+        WM_AGAIN if with_app(|a| a.config.welcomed) == Some(false) => settings::welcome(),
         WM_AGAIN => settings::open(),
         WM_CLIPBOARDUPDATE => {
             with_app(|a| a.clip_tries = 0);
@@ -1901,7 +2094,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
         }
         WM_TIMER if wparam.0 == CLIP => {
-            if with_app(|a| a.config.clipboard) != Some(true) {
+            if with_app(|a| a.extras.clips_on) != Some(true) {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), CLIP);
                 }
@@ -1936,6 +2129,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.paint_island();
                 }
                 DANCE => a.dance(),
+                LOOK => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), LOOK);
+                    }
+                    if a.config.theme == 2 || a.config.accent == "accent" {
+                        a.look_changed();
+                    }
+                }
                 CLEAR => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), CLEAR);
@@ -2002,6 +2203,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_TRAY => {
             let event = lparam.0 as u32;
+            // A click on a message.
+            if event == NIN_BALLOONUSERCLICK && with_app(|a| a.offers_page.replace(false)) == Some(true) {
+                open_page();
+            }
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                 menu(hwnd);
             }
@@ -2018,6 +2223,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         // The taskbar moved, grew or shrank.
         WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => unsafe {
             SetTimer(Some(hwnd), LAYOUT, 400, None);
+        },
+        // Light or dark, or another accent colour. Many of these come at once.
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => unsafe {
+            SetTimer(Some(hwnd), LOOK, 300, None);
         },
         // Lock and unlock.
         0x02B1 if wparam.0 == 7 || wparam.0 == 8 => {
@@ -2125,6 +2334,7 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     island.open = true;
     shot("island-open", &mut island, &extras)?;
     extras.online.lyrics_on = true;
+    shot("page-no-calendar", { island.show_page(Page::Agenda); &mut island }, &extras)?;
     shot("page-no-town", { island.show_page(Page::Weather); &mut island }, &extras)?;
     extras.online.town = Some(online::Town { name: "Paris, France".into(), ..Default::default() });
     let day = |weekday, code, high, low| online::Day { weekday, code, high, low };
@@ -2137,6 +2347,7 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
         rain: 100.0,
         days: vec![day(5, 80, 10.8, 4.6), day(6, 3, 7.1, 2.9), day(0, 0, 5.3, 0.8), day(1, 71, 1.0, -4.0), day(2, 2, 6.7, 0.6), day(3, 95, 12.6, 6.7)],
     });
+    extras.online.agenda = calendar::Agenda::sample(calendar::wall(&time));
     extras.online.at = 12.0;
     extras.online.lyrics = online::Lyrics::Timed(
         ["First made up line", "Another line goes by", "This is the one being sung", "And here is what comes next", "A much longer line that does not fit across the whole island at once", "Nearly the end"]
@@ -2147,6 +2358,7 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     );
     for (name, page, hover) in [
         ("page-weather", Page::Weather, None),
+        ("page-agenda", Page::Agenda, None),
         ("page-lyrics", Page::Lyrics, None),
         ("page-clipboard", Page::Clipboard, Some(island::Hit::Clip(1))),
         ("page-shelf", Page::Shelf, Some(island::Hit::Shelf(1))),
@@ -2173,7 +2385,7 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     for section in 0..settings::SECTIONS.len() {
         let capturing = (section == settings::SHORTCUTS).then_some(1);
         let view = settings::View { section, capturing, hover: Some(settings::Hit::Section(1)), stills: stills.clone(), ..Default::default() };
-        let facts = settings::Facts { config: &config, startup: true, keys_ok: [false, true], accent: 0x0a84ff, library: &extras.library };
+        let facts = settings::Facts { config: &config, startup: true, keys_ok: [false, true], accent: 0x0a84ff, library: &extras.library, newer: None, looked: "", installed: section > 0, calendar: "" };
         let s = Surface::new(&f, (settings::W + 2.0 * settings::MARGIN) as i32, (settings::H + 2.0 * settings::MARGIN) as i32, 1.0)?;
         s.paint(&f, |p| settings::draw(p, &view, &facts));
         let _ = s.save_bmp(&folder.join(format!("settings{section}.bmp")));
@@ -2185,9 +2397,16 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
         browser.collect(&f);
         browser.want(0..browser.projects.as_ref().map_or(0, |p| p.len().min(12)));
     }
+    for can_install in [true, false] {
+        let view = settings::View { welcome: Some(settings::Welcome { can_install, ..Default::default() }), ..Default::default() };
+        let facts = settings::Facts { config: &config, startup: true, keys_ok: [true; 2], accent: 0x0a84ff, library: &extras.library, newer: None, looked: "", installed: false, calendar: "" };
+        let s = Surface::new(&f, (settings::W + 2.0 * settings::MARGIN) as i32, (settings::H + 2.0 * settings::MARGIN) as i32, 1.0)?;
+        s.paint(&f, |p| settings::draw(p, &view, &facts));
+        let _ = s.save_bmp(&folder.join(format!("welcome{}.bmp", can_install as u8)));
+    }
     for (name, browser) in [("settings-engine", browser), ("settings-engine-sample", engine::Browser::sample(30))] {
-        let view = settings::View { section: 1, hover: Some(settings::Hit::Project(1)), browser: Some(browser), ..Default::default() };
-        let facts = settings::Facts { config: &config, startup: true, keys_ok: [true; 2], accent: 0x0a84ff, library: &extras.library };
+        let view = settings::View { section: settings::WALLPAPER, hover: Some(settings::Hit::Project(1)), browser: Some(browser), ..Default::default() };
+        let facts = settings::Facts { config: &config, startup: true, keys_ok: [true; 2], accent: 0x0a84ff, library: &extras.library, newer: None, looked: "", installed: true, calendar: "" };
         let s = Surface::new(&f, (settings::W + 2.0 * settings::MARGIN) as i32, (settings::H + 2.0 * settings::MARGIN) as i32, 1.0)?;
         s.paint(&f, |p| settings::draw(p, &view, &facts));
         let _ = s.save_bmp(&folder.join(format!("{name}.bmp")));
@@ -2208,9 +2427,77 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     for (kind, (w, h)) in widgets::SIZES.iter().enumerate() {
         let m = 2.0 * widgets::MARGIN;
         let s = Surface::new(&f, (*w + m) as i32, (*h + m) as i32, 1.0)?;
-        s.paint(&f, |p| widgets::draw(p, kind, &media, &stats, &time, "- [x] back up the old version\n- [ ] try the seek bar\n- [ ] test in Valorant", None));
+        s.paint(&f, |p| widgets::draw(p, kind, &media, &stats, &time, &extras.online.agenda, "- [x] back up the old version\n- [ ] try the seek bar\n- [ ] test in Valorant", None));
         let _ = s.save_bmp(&folder.join(format!("widget{kind}.bmp")));
     }
+    Ok(())
+}
+
+/// Started by hand. False if another copy should do the work.
+fn take_turn(turn: HANDLE, busy: bool) -> bool {
+    let newer = || install::installed().filter(|v| !install::is_this() && install::is_newer(install::VERSION, v));
+    if let Some(running) = install::running().filter(|_| busy) {
+        // Starting the download again after installing it only means: show me Synorama.
+        let known = install::installed().is_some() && newer().is_none();
+        let old = match running {
+            install::Running::This(window) | install::Running::Other(window) if known || matches!(running, install::Running::This(_)) => {
+                unsafe {
+                    let mut process = 0;
+                    GetWindowThreadProcessId(window, Some(&mut process));
+                    let _ = AllowSetForegroundWindow(process);
+                    let _ = PostMessageW(Some(window), WM_AGAIN, WPARAM(0), LPARAM(0));
+                }
+                return false;
+            }
+            install::Running::This(window) | install::Running::Other(window) => window,
+        };
+        let question = match newer() {
+            Some(v) => format!("Update Synorama from {v} to {}?\n\nYour settings stay as they are.", install::VERSION),
+            None => format!("Another copy of Synorama is running.\n\nUse this one ({}) instead?", install::VERSION),
+        };
+        if !install::say(&question, MB_YESNO | MB_ICONQUESTION) {
+            return false;
+        }
+        if !install::close(old, turn) {
+            install::say("The other copy is still running. Quit it from its tray icon, then try again.", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        return newer().is_none() || !hand_over();
+    }
+    if busy {
+        return false;
+    }
+    match install::installed().filter(|_| !install::is_this()) {
+        None => true,
+        Some(v) if install::is_newer(install::VERSION, &v) => {
+            if install::say(&format!("Update Synorama from {v} to {}?\n\nYour settings stay as they are.", install::VERSION), MB_YESNO | MB_ICONQUESTION) {
+                !hand_over()
+            } else {
+                false
+            }
+        }
+        // The same or a newer one is installed already.
+        Some(_) => !std::env::var_os("LOCALAPPDATA").is_some_and(|base| install::start(&std::path::Path::new(&base).join("Programs\\Synorama\\Synorama.exe"), "--restart")),
+    }
+}
+
+/// Installs this copy and starts it there.
+fn hand_over() -> bool {
+    match install::install() {
+        Ok(program) => install::start(&program, "--installed"),
+        Err(why) => {
+            install::say(&why, MB_OK | MB_ICONWARNING);
+            false
+        }
+    }
+}
+
+fn install_quietly(turn: HANDLE, busy: bool) -> Result<()> {
+    if let Some(install::Running::This(window) | install::Running::Other(window)) = install::running().filter(|_| busy) {
+        install::close(window, turn);
+    }
+    let program = install::install().map_err(|why| Error::new(E_FAIL, why))?;
+    install::start(&program, "--installed");
     Ok(())
 }
 
@@ -2234,20 +2521,25 @@ fn run() -> Result<()> {
         }
         if first.as_deref() == Some("--snapshot") {
             let folder = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
+            draw::set_light(args.next().as_deref() == Some("light"));
             return snapshot(&folder);
         }
 
-        let _mutex = CreateMutexW(None, true, w!("Local\\SynoramaRust"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if first.is_none() {
-                if let Ok(running) = FindWindowW(w!("SynoramaMain"), None) {
-                    let mut process = 0;
-                    GetWindowThreadProcessId(running, Some(&mut process));
-                    let _ = AllowSetForegroundWindow(process);
-                    let _ = PostMessageW(Some(running), WM_AGAIN, WPARAM(0), LPARAM(0));
-                }
+        let turn = CreateMutexW(None, true, w!("Local\\SynoramaRust"))?;
+        let busy = GetLastError() == ERROR_ALREADY_EXISTS;
+        match first.as_deref() {
+            Some("--uninstall") => {
+                install::uninstall(args.next().as_deref() == Some("--quiet"), turn, busy);
+                return Ok(());
             }
-            return Ok(());
+            // For package managers: no questions.
+            Some("--install") => return install_quietly(turn, busy),
+            // The copy that installed this one is on its way out.
+            Some("--installed") if busy && !install::wait(turn) => return Ok(()),
+            None if !take_turn(turn, busy) => return Ok(()),
+            None | Some("--installed") => {}
+            _ if busy => return Ok(()),
+            _ => {}
         }
         audio::start();
 
@@ -2267,7 +2559,8 @@ fn run() -> Result<()> {
         let px = |v: f32| (v * scale).round() as i32;
 
         let main = create(w!("SynoramaMain"), WS_EX_TOOLWINDOW, 0, 0, 0, 0)?;
-        let (iw, ih) = (px(island::WIDTH), px(island::HEIGHT));
+        let island_scale = scale * config::ISLAND[config.size.min(2)].1;
+        let (iw, ih) = ((island::WIDTH * island_scale).round() as i32, (island::HEIGHT * island_scale).round() as i32);
         let island_hwnd = create(
             w!("SynoramaIsland"),
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -2276,7 +2569,7 @@ fn run() -> Result<()> {
             iw,
             ih,
         )?;
-        let island_surface = Surface::new(&f, iw, ih, scale)?;
+        let island_surface = Surface::new(&f, iw, ih, island_scale)?;
 
         let progman = FindWindowW(w!("Progman"), None).ok();
         let mut all = Vec::new();
@@ -2325,9 +2618,11 @@ fn run() -> Result<()> {
             (Some(name), Some(latitude), Some(longitude)) => Some(online::Town { name: name.into(), latitude, longitude }),
             _ => None,
         };
-        let online = online::Online::start(main, WM_ONLINE, town, config.fahrenheit, config.lyrics);
+        let mut online = online::Online::start(main, WM_ONLINE, town, config.fahrenheit, config.lyrics && config.welcomed);
+        online.set_calendar(&library::unseal(&config.calendar).unwrap_or_default());
+        online.newer = Some(config.told.clone()).filter(|v| install::is_newer(v, install::VERSION));
         let library = library::Library::start(main, WM_LIBRARY, config.servers.clone(), &config.episodes);
-        let extras = Extras { online, library, clips_on: config.clipboard, shelf: shelf::Shelf::load(&f), mixer: mixer::Mixer::start(main, WM_MIXER), ..Default::default() };
+        let extras = Extras { online, library, clips_on: config.clipboard && config.welcomed, shelf: shelf::Shelf::load(&f), mixer: mixer::Mixer::start(main, WM_MIXER), ..Default::default() };
         let window = main.0 as isize;
         let media = Media::new(move || {
             let _ = PostMessageW(Some(HWND(window as _)), WM_SONG, WPARAM(0), LPARAM(0));
@@ -2374,7 +2669,10 @@ fn run() -> Result<()> {
             keys_live: [None; 2],
             keys_ok: [true; 2],
             settings: None,
+            installed: install::is_this(),
+            offers_page: false.into(),
         };
+        app.use_look();
         app.island.settle(&app.media);
         app.paint_island();
         let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
@@ -2394,6 +2692,11 @@ fn run() -> Result<()> {
         app.update_state();
         SetTimer(Some(main), TICK, 500, None);
         APP.set(Some(app));
+        if with_app(|a| a.config.welcomed) == Some(false) {
+            settings::welcome();
+        } else if first.as_deref() == Some("--installed") {
+            with_app(|a| a.balloon("Synorama is installed. Point at the top of the screen, or right-click its tray icon."));
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {

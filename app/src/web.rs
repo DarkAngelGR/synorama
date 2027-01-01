@@ -84,7 +84,7 @@ pub fn encode(s: &str) -> String {
 /// Returns the status number and what came back. `seconds` is how long the server may think.
 pub fn send(method: PCWSTR, url: &Url, path: &str, headers: &str, body: Option<&str>, seconds: i32, limit: usize) -> Result<(u32, Vec<u8>)> {
     unsafe {
-        let session = opened(WinHttpOpen(w!("Synorama/1.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        let session = opened(WinHttpOpen(&HSTRING::from(concat!("Synorama/", env!("CARGO_PKG_VERSION"))), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         WinHttpSetTimeouts(session.0, 6000, 6000, 8000, seconds * 1000)?;
         WinHttpSetOption(Some(session.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes()))?;
         let server = opened(WinHttpConnect(session.0, &HSTRING::from(&url.host), url.port, 0))?;

@@ -47,7 +47,7 @@ pub fn seal(key: &str) -> Option<String> {
     Some(taken(out).iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn unseal(hex: &str) -> Option<String> {
+pub fn unseal(hex: &str) -> Option<String> {
     let mut bytes: Vec<u8> = hex.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect::<Option<_>>()?;
     let mut out = CRYPT_INTEGER_BLOB::default();
     unsafe { CryptUnprotectData(&blob(&mut bytes), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()? };

@@ -68,6 +68,58 @@ pub fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is the light look on?
+pub fn light() -> bool {
+    LIGHT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_light(on: bool) {
+    LIGHT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pick(dark: u32, bright: u32) -> u32 {
+    if light() { bright } else { dark }
+}
+
+/// Everything is written for the dark look, with white text. In the light look these become ink.
+/// White that has to stay white, on a coloured button for example, is ALWAYS_WHITE.
+const INK: [(u32, u32); 4] = [(0xffffff, 0x1c1c1e), (0x8e8e93, 0x66666b), (0xffd60a, 0x8f6b00), (0xff9f0a, 0xb25a00)];
+pub const ALWAYS_WHITE: u32 = 0xfefefe;
+
+fn tone(c: D2D1_COLOR_F, light: bool) -> D2D1_COLOR_F {
+    if !light {
+        return c;
+    }
+    let part = |v: f32| (v * 255.0).round() as u32;
+    let rgb = part(c.r) << 16 | part(c.g) << 8 | part(c.b);
+    INK.iter().find(|i| i.0 == rgb).map_or(c, |i| rgba(i.1, c.a))
+}
+
+fn brightness(c: D2D1_COLOR_F) -> f32 {
+    0.3 * c.r + 0.59 * c.g + 0.11 * c.b
+}
+
+/// Black or white, whichever can be read on this colour.
+pub fn on(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    rgba(if brightness(c) > 0.45 { 0x000000 } else { ALWAYS_WHITE }, 1.0)
+}
+
+/// An accent colour moved just far enough to be seen on the background.
+pub fn readable(rgb: u32, light: bool) -> u32 {
+    let (c, mut moved) = (rgba(rgb, 1.0), rgb);
+    let (now, limit) = (brightness(c), if light { 0.38 } else { 0.3 });
+    let each = |change: &dyn Fn(f32) -> f32| [c.r, c.g, c.b].iter().fold(0, |sum, v| sum << 8 | (change(*v) * 255.0).round() as u32);
+    if light && now > limit {
+        moved = each(&|v| v * limit / now);
+    } else if !light && now < limit {
+        let t = (limit - now) / (1.0 - now);
+        moved = each(&|v| v + (1.0 - v) * t);
+    }
+    moved
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align {
     Left,
@@ -85,7 +137,7 @@ pub struct Painter<'a> {
 
 impl Painter<'_> {
     fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
-        let c = D2D1_COLOR_F { a: c.a * self.opacity.get(), ..c };
+        let c = tone(D2D1_COLOR_F { a: c.a * self.opacity.get(), ..c }, light());
         unsafe { self.rt.CreateSolidColorBrush(&c, None).ok() }
     }
 
@@ -314,7 +366,7 @@ impl Painter<'_> {
 
     /// Album art with rounded corners, or a placeholder.
     pub fn art(&self, art: Option<&IWICBitmapSource>, r: Rect, radius: f32) {
-        self.round(r, radius, rgba(0x2c2c2e, 1.0));
+        self.round(r, radius, rgba(pick(0x2c2c2e, 0xd9d9de), 1.0));
         let Some(source) = art else {
             self.text("\u{E8D6}", r, r.w * 0.4, false, rgba(0x8e8e93, 1.0), Align::Center, ICONS, false);
             return;
@@ -511,5 +563,24 @@ impl Drop for Surface {
             let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_looks_can_be_read() {
+        let same = |c: D2D1_COLOR_F, rgb: u32| (c.r, c.g, c.b) == (rgba(rgb, 1.0).r, rgba(rgb, 1.0).g, rgba(rgb, 1.0).b);
+        let t = tone(rgba(0xffffff, 0.5), true);
+        assert!(same(t, 0x1c1c1e) && t.a == 0.5);
+        assert!(same(tone(rgba(ALWAYS_WHITE, 1.0), true), ALWAYS_WHITE) && same(tone(rgba(0xffffff, 1.0), false), 0xffffff));
+        for rgb in [0x000000, 0xffffff, 0x0a84ff, 0xffff00, 0x200040, 0xdd99ee] {
+            assert!(brightness(rgba(readable(rgb, true), 1.0)) < 0.39, "{rgb:06x}");
+            assert!(brightness(rgba(readable(rgb, false), 1.0)) > 0.29, "{rgb:06x}");
+        }
+        assert_eq!(readable(0xdd99ee, false), 0xdd99ee);
+        assert!(same(on(rgba(0xffffff, 1.0)), 0) && same(on(rgba(0x200040, 1.0)), ALWAYS_WHITE));
     }
 }

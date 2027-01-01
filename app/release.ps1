@@ -1,4 +1,4 @@
-# Builds the download: a program without this PC's folder names in it, zipped with the licences.
+# Builds the download: one program, without this PC's folder names in it, and its checksum.
 $ErrorActionPreference = 'Stop'
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 # The last match wins, so the widest folder comes first.
@@ -8,13 +8,19 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
     "--remap-path-prefix=$cargoHome=cargo"
     "--remap-path-prefix=$PSScriptRoot=app"
 ) -join [char]0x1f
-cargo build --release --manifest-path "$PSScriptRoot\Cargo.toml"
+# Cargo writes its progress where errors go; only its exit code counts.
+$ErrorActionPreference = 'Continue'
+cargo build --release --locked --manifest-path "$PSScriptRoot\Cargo.toml"
 if ($LASTEXITCODE) { throw 'the build failed' }
+$ErrorActionPreference = 'Stop'
 $program = "$PSScriptRoot\target\release\synorama.exe"
 $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($program))
 foreach ($name in $env:USERNAME, 'VCRUNTIME140') {
     if ($text.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "the program mentions $name" }
 }
-$zip = "$PSScriptRoot\target\synorama.zip"
-Compress-Archive -Force -DestinationPath $zip -Path $program, "$PSScriptRoot\..\LICENSE", "$PSScriptRoot\..\THIRD-PARTY.md"
-"$((Get-FileHash $zip).Hash.ToLower())  synorama.zip"
+$folder = "$PSScriptRoot\target\download"
+New-Item -ItemType Directory -Force $folder | Out-Null
+Copy-Item -Force $program $folder
+$hash = (Get-FileHash "$folder\synorama.exe").Hash.ToLower()
+[IO.File]::WriteAllText("$folder\synorama.exe.sha256", "$hash  synorama.exe`n")
+$hash

@@ -1,4 +1,5 @@
 //! The open island's extra pages: clipboard, file shelf, sound and timer.
+use crate::calendar::Agenda;
 use crate::clip::{self, Clips};
 use crate::clock::{Clock, Kind, PRESETS};
 use crate::draw::*;
@@ -18,19 +19,22 @@ pub enum Page {
     Sound,
     Timer,
     Weather,
+    /// Coming events.
+    Agenda,
     /// Radarr and Sonarr.
     Library,
     /// Reached from the home page rather than a tab.
     Lyrics,
 }
 
-pub const TABS: [(Page, &str); 7] = [
+pub const TABS: [(Page, &str); 8] = [
     (Page::Home, "\u{E80F}"),
     (Page::Clipboard, "\u{E77F}"),
     (Page::Shelf, "\u{E8B7}"),
     (Page::Sound, "\u{E9E9}"),
     (Page::Timer, "\u{E916}"),
     (Page::Weather, "\u{E706}"),
+    (Page::Agenda, "\u{E787}"),
     (Page::Library, "\u{E8B2}"),
 ];
 
@@ -109,6 +113,7 @@ pub fn furthest(page: Page, x: &Extras) -> usize {
         Page::Clipboard => x.clips.items.len().saturating_sub(ROWS),
         Page::Shelf => x.shelf.items.len().div_ceil(ACROSS).saturating_sub(2),
         Page::Library => library_page::furthest(&x.library),
+        Page::Agenda => x.online.agenda.coming(x.online.agenda.now).len().saturating_sub(ROWS),
         Page::Sound => (x.mixer.devices.len() + x.mixer.apps.len()).saturating_sub(ROWS),
         Page::Lyrics => match &x.online.lyrics {
             Lyrics::Plain(lines) => lines.len().saturating_sub(LYRIC_ROWS),
@@ -129,6 +134,11 @@ pub fn buttons(page: Page, scroll: usize, x: &Extras, clock: &Clock) -> Vec<(Hit
     match page {
         Page::Home => {}
         Page::Library => v = library_page::buttons(&x.library, scroll),
+        Page::Agenda => {
+            if !x.online.agenda.on {
+                v.push((Hit::Calendar, Rect::new(LEFT + OPEN_W / 2.0 - 70.0, 146.0, 140.0, 28.0)));
+            }
+        }
         Page::Weather => {
             v.push((Hit::Units, chip(0.0, 40.0)));
             v.push((Hit::Town, if x.online.town.is_some() { chip(46.0, 60.0) } else { Rect::new(LEFT + OPEN_W / 2.0 - 60.0, 146.0, 120.0, 28.0) }));
@@ -239,12 +249,13 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
     let pill = |r: Rect, text: &str, on: bool, hovered: bool| {
         let back = if on { accent } else { rgba(0xffffff, if hovered { 0.22 } else { 0.11 }) };
         p.round(r, r.h / 2.0, back);
-        p.text(text, r, 11.5, true, if on { rgba(0x000000, 1.0) } else { white }, Align::Center, TEXT, false);
+        p.text(text, r, 11.5, true, if on { self::on(accent) } else { white }, Align::Center, TEXT, false);
     };
     match page {
         Page::Home => return,
         Page::Library => return library_page::draw(p, &x.library, look),
         Page::Weather => weather(p, &x.online),
+        Page::Agenda => agenda(p, &x.online.agenda, look),
         Page::Lyrics => lyrics(p, &x.online, look),
         Page::Clipboard => {
             heading(p, if x.copied.is_some_and(|t| t.elapsed().as_millis() < 1500) { "Copied" } else { "Clipboard" });
@@ -281,6 +292,7 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
             Hit::ClipSwitch => pill(r, if x.clips_on { "On" } else { "Off" }, x.clips_on, hot(hit)),
             Hit::Units => pill(r, if x.online.fahrenheit { "°F" } else { "°C" }, false, hot(hit)),
             Hit::Town => pill(r, if x.online.town.is_some() { "Town" } else { "Choose a town" }, x.online.town.is_none(), hot(hit)),
+            Hit::Calendar => pill(r, "Add a calendar...", true, hot(hit)),
             Hit::ClipClear | Hit::ShelfClear => pill(r, "Clear", false, hot(hit)),
             Hit::ShelfAll => pill(r, "Drag all", false, hot(hit)),
             Hit::ClipRemove(i) if hot(hit) || hot(Hit::Clip(i)) => small_cross(p, r, hot(hit)),
@@ -345,10 +357,34 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
     }
     if page == Page::Shelf && look.dropping {
         let area = Rect::new(LEFT + 16.0, LIST - 2.0, OPEN_W - 32.0, 150.0);
-        p.round(area, 16.0, rgba(0x000000, 0.72));
+        p.round(area, 16.0, rgba(pick(0x000000, ALWAYS_WHITE), 0.72));
         p.outline(area, 16.0, accent);
         p.text("Drop to keep here", area, 14.0, true, white, Align::Center, TEXT, false);
     }
+}
+
+fn agenda(p: &Painter, a: &Agenda, look: &Look) {
+    let (white, soft, accent) = (rgba(0xffffff, 1.0), rgba(SOFT.0, SOFT.1), rgba(look.accent, 1.0));
+    heading(p, "Coming up");
+    if !a.on {
+        p.text("\u{E787}", Rect::new(LEFT, 52.0, OPEN_W, 40.0), 28.0, false, soft, Align::Center, ICONS, false);
+        p.text("See your events here and on the calendar widget", Rect::new(LEFT + 20.0, 98.0, OPEN_W - 40.0, 22.0), 12.5, false, white, Align::Center, TEXT, false);
+        p.text("Works with Google, Outlook and iCloud", Rect::new(LEFT + 20.0, 118.0, OPEN_W - 40.0, 20.0), 11.5, false, soft, Align::Center, TEXT, false);
+        return;
+    }
+    let now = a.now;
+    let coming = a.coming(now);
+    if coming.is_empty() {
+        return empty(p, "\u{E787}", if !a.trouble.is_empty() { a.trouble } else if a.known { "Nothing planned for the coming weeks" } else { "Looking..." });
+    }
+    for (slot, e) in coming.iter().skip(look.scroll).take(ROWS).enumerate() {
+        let (r, on) = (row(slot), e.now(now));
+        p.round(r, 8.0, rgba(0xffffff, if on { 0.14 } else { 0.06 }));
+        p.text(&e.day(now), Rect::new(r.x + 10.0, r.y, 84.0, r.h), 11.5, false, if on { accent } else { soft }, Align::Left, TEXT, false);
+        p.text(&e.title, Rect::new(r.x + 96.0, r.y, r.w - 196.0, r.h), 12.0, true, white, Align::Left, TEXT, false);
+        p.text(&e.hours(), Rect::new(r.x + r.w - 98.0, r.y, 88.0, r.h), 11.5, false, soft, Align::Right, TEXT, false);
+    }
+    scrollbar(p, look, coming.len().saturating_sub(ROWS));
 }
 
 fn weather(p: &Painter, o: &Online) {

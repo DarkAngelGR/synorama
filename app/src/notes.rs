@@ -1,19 +1,16 @@
-//! The notes editor: a dark window that saves as you type.
-use crate::config;
+//! The notes editor: a plain window that saves as you type.
+use crate::{config, paper};
 use std::cell::Cell;
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const SAVE: usize = 1;
-const PAPER: COLORREF = COLORREF(0x001c1818);
 
 thread_local! {
     static WINDOW: Cell<isize> = const { Cell::new(0) };
-    static BRUSH: Cell<isize> = const { Cell::new(0) };
     static FONT: Cell<isize> = const { Cell::new(0) };
 }
 
@@ -28,14 +25,11 @@ pub fn is_open() -> bool {
 
 pub fn register() {
     unsafe {
-        let brush = CreateSolidBrush(PAPER);
-        BRUSH.set(brush.0 as isize);
         let font = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
         FONT.set(font.0 as isize);
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: brush,
             lpszClassName: w!("SynoramaNotes"),
             ..Default::default()
         };
@@ -65,8 +59,7 @@ pub fn open() {
         ) else {
             return;
         };
-        let dark = BOOL(1);
-        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), 4);
+        paper::title_bar(window);
         let mut r = RECT::default();
         let _ = GetClientRect(window, &mut r);
         let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
@@ -100,12 +93,8 @@ pub fn flush() {
 extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_CTLCOLOREDIT => {
-                let dc = HDC(wparam.0 as _);
-                SetTextColor(dc, COLORREF(0x00f2f2f2));
-                SetBkColor(dc, PAPER);
-                return LRESULT(BRUSH.get());
-            }
+            WM_ERASEBKGND => return paper::erase(hwnd, wparam),
+            WM_CTLCOLOREDIT => return paper::control(wparam, false, false),
             // 0x300 = EN_CHANGE: save shortly after typing pauses.
             WM_COMMAND if (wparam.0 >> 16) & 0xffff == 0x300 => {
                 SetTimer(Some(hwnd), SAVE, 600, None);

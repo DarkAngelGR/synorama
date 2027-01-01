@@ -1,5 +1,6 @@
 ﻿//! The island at the top of the screen. Coordinates are device independent pixels.
 use crate::audio;
+use crate::calendar;
 use crate::clock::{Clock, Event, Kind};
 use crate::draw::*;
 use crate::library::View;
@@ -17,6 +18,8 @@ const ORANGE: u32 = 0xff9f0a;
 pub const OPEN_W: f32 = 400.0;
 pub const LEFT: f32 = (WIDTH - OPEN_W) / 2.0;
 const TOP: f32 = 3.0;
+/// Width of one small picture at the bottom.
+const TAB: f32 = 164.5 / TABS.len() as f32;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
@@ -44,6 +47,8 @@ pub enum Hit {
     Reset,
     Units,
     Town,
+    /// Asks for a calendar link.
+    Calendar,
     Lyric(usize),
     LibraryView(View),
     Search,
@@ -142,6 +147,11 @@ impl Island {
         self.notice = Some((notice, Instant::now() + Duration::from_millis(3500)));
     }
 
+    /// For what should not be missed.
+    pub fn say_longer(&mut self, notice: Notice) {
+        self.notice = Some((notice, Instant::now() + Duration::from_secs(9)));
+    }
+
     /// True once, at the moment a countdown ends.
     pub fn timer_finished(&mut self) -> bool {
         let say = |text: &str| Notice { icon: "\u{E916}", text: text.into() };
@@ -224,7 +234,7 @@ impl Island {
         }
         let footer = TOP + self.target(media).1 - 33.0;
         let mut v: Vec<(Hit, Rect)> =
-            (0..TABS.len()).map(|i| (Hit::Tab(TABS[i].0), Rect::new(LEFT + 105.0 + i as f32 * 23.5, footer, 23.5, 26.0))).collect();
+            (0..TABS.len()).map(|i| (Hit::Tab(TABS[i].0), Rect::new(LEFT + 105.0 + i as f32 * TAB, footer, TAB, 26.0))).collect();
         if self.page != Page::Home {
             v.extend(pages::buttons(self.page, self.scroll, extras, &self.clock));
             return v;
@@ -256,7 +266,7 @@ impl Island {
         let radius = if self.h < 44.0 { self.h / 2.0 } else { 32.0 };
         // An invisible strip up to the screen edge, so flicking the mouse to the top finds the pill.
         p.round(Rect::new(body.x, 0.0, body.w, TOP + 2.0), 0.0, rgba(0x000000, 0.005));
-        p.round(body, radius, rgba(0x000000, 1.0));
+        p.round(body, radius, rgba(pick(0x000000, 0xf7f7f9), 1.0));
         p.clip(body);
         let time = format!("{:02}:{:02}", now.wHour, now.wMinute);
         let white = rgba(0xffffff, 1.0);
@@ -269,7 +279,8 @@ impl Island {
                 // Gently breathes while the music plays. Not when closed, where only the bars are redrawn.
                 let pulse = if media.playing && mode == Mode::Open { 0.05 * (seconds * 1.6).sin() } else { 0.0 };
                 p.wash(blur, body, radius, 0.72 + pulse);
-                p.gradient(body, radius, rgba(0x000000, 0.22), rgba(0x000000, 0.68));
+                let (shade, top, bottom) = if light() { (0xffffff, 0.74, 0.86) } else { (0x000000, 0.22, 0.68) };
+                p.gradient(body, radius, rgba(shade, top), rgba(shade, bottom));
             }
         }
         if mode == Mode::Open {
@@ -388,7 +399,14 @@ impl Island {
             }
         } else {
             p.text(time, Rect::new(LEFT + 22.0, 14.0, 150.0, 48.0), 34.0, true, white, Align::Left, TEXT, false);
-            p.text(&format!("{weekday}, {} {month}", now.wDay), Rect::new(LEFT + 150.0, 20.0, 228.0, 36.0), 13.0, false, soft, Align::Right, TEXT, false);
+            let moment = calendar::wall(now);
+            let next = extras.online.agenda.next(moment);
+            let y = if next.is_some() { 11.0 } else { 20.0 };
+            p.text(&format!("{weekday}, {} {month}", now.wDay), Rect::new(LEFT + 150.0, y, 228.0, 36.0), 13.0, false, soft, Align::Right, TEXT, false);
+            if let Some(e) = next {
+                let when = e.when(moment);
+                p.text(&format!("{when}  ·  {}", e.title), Rect::new(LEFT + 130.0, 38.0, 248.0, 22.0), 12.5, true, white, Align::Right, TEXT, false);
+            }
         }
 
         let (level, muted) = system::volume();
@@ -409,7 +427,7 @@ impl Island {
                     }
                     // A dot on the timer tab while something is running.
                     if page == Page::Timer && self.clock.pill(Instant::now()).is_some() {
-                        p.circle(r.x + 19.5, r.y + 6.0, 2.5, rgba(ORANGE, 1.0));
+                        p.circle(r.x + r.w - 4.0, r.y + 6.0, 2.5, rgba(ORANGE, 1.0));
                     }
                     p.text(icon, r, 13.0, false, if on { white } else { soft }, Align::Center, ICONS, false);
                 }
@@ -424,7 +442,7 @@ impl Island {
                     let grow = if hovered { 1.5 } else { 0.0 };
                     p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0 + grow, accent);
                     let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
-                    p.text(icon, r, 16.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
+                    p.text(icon, r, 16.0, false, on(accent), Align::Center, ICONS, false);
                 }
                 Hit::Previous | Hit::Next | Hit::Mute => {
                     if hovered {

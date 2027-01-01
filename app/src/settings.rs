@@ -4,6 +4,7 @@ use crate::draw::*;
 use crate::engine::{self, Browser};
 use crate::keys::{self, Key};
 use crate::library::{self, Library, Link};
+use crate::install;
 use crate::taskbar;
 use crate::{with_app, App, WM_MOUSE_LEFT};
 use windows::core::*;
@@ -16,11 +17,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const MARGIN: f32 = 14.0;
 pub const W: f32 = 640.0;
 pub const H: f32 = 440.0;
-const WALLPAPER: usize = 1;
-const TASKBAR: usize = 3;
-pub const SHORTCUTS: usize = 4;
-pub const MEDIA: usize = 6;
-pub const SECTIONS: [(&str, &str); 7] = [("General", "\u{E713}"), ("Wallpaper", "\u{E771}"), ("Widgets", "\u{ECAA}"), ("Taskbar", "\u{E90E}"), ("Shortcuts", "\u{E765}"), ("Online", "\u{E774}"), ("Movies and TV", "\u{E8B2}")];
+const LOOK: usize = 1;
+pub const WALLPAPER: usize = 2;
+pub const TASKBAR: usize = 4;
+pub const SHORTCUTS: usize = 5;
+pub const MEDIA: usize = 7;
+pub const SECTIONS: [(&str, &str); 8] = [("General", "\u{E713}"), ("Look", "\u{E790}"), ("Wallpaper", "\u{E771}"), ("Widgets", "\u{ECAA}"), ("Taskbar", "\u{E90E}"), ("Shortcuts", "\u{E765}"), ("Online", "\u{E774}"), ("Movies and TV", "\u{E8B2}")];
 const X: f32 = 192.0;
 const INNER: f32 = W - X - 20.0;
 const ROW: f32 = 50.0;
@@ -62,6 +64,13 @@ pub mod id {
     pub const ONLY_DESKTOP: usize = 413;
     pub const BLUR: usize = 414;
     pub const COLOUR: usize = 415;
+    pub const THEME: usize = 500;
+    pub const ACCENT: usize = 501;
+    pub const SIZE: usize = 502;
+    pub const CALENDAR: usize = 510;
+    pub const REMIND: usize = 511;
+    pub const UPDATES: usize = 520;
+    pub const VERSION: usize = 521;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -72,6 +81,9 @@ pub enum Hit {
     Section(usize),
     Command(usize),
     Key(usize),
+    /// A switch on the welcome page.
+    Choice(usize),
+    Start,
 }
 
 enum Kind {
@@ -104,6 +116,37 @@ pub struct View {
     pub stills: Vec<Option<IWICBitmapSource>>,
     /// Open while choosing one of Wallpaper Engine's wallpapers.
     pub browser: Option<Browser>,
+    /// The very first page, instead of the sections.
+    pub welcome: Option<Welcome>,
+}
+
+/// What the first page asks.
+#[derive(Clone)]
+pub struct Welcome {
+    /// Not offered when this is the installed copy already.
+    pub can_install: bool,
+    /// Install, start with Windows, lyrics, clipboard history, new versions.
+    pub on: [bool; 5],
+}
+
+impl Default for Welcome {
+    fn default() -> Welcome {
+        Welcome { can_install: true, on: [true; 5] }
+    }
+}
+
+const QUESTIONS: [(&str, &str); 5] = [
+    ("Install Synorama", "Adds it to the Start menu and to Windows' list of apps. No admin rights needed"),
+    ("Start with Windows", "So the island is there when you sign in"),
+    ("Lyrics", "Sends the song's name to lrclib.net when you open them"),
+    ("Clipboard history", "Keeps text you copy in memory until you quit. Never saved, never sent"),
+    ("Tell me about new versions", "Asks GitHub once a day. Nothing is installed by itself"),
+];
+pub const THEMES: [&str; 3] = ["Dark", "Light", "Same as Windows"];
+
+/// The same ready-made colours as the taskbar, but the first one is the song's.
+pub fn accent_name(saved: &str) -> String {
+    if saved.is_empty() { "From the cover".into() } else { taskbar::colour_name(saved) }
 }
 
 pub struct Facts<'a> {
@@ -113,6 +156,13 @@ pub struct Facts<'a> {
     pub keys_ok: [bool; 2],
     pub accent: u32,
     pub library: &'a Library,
+    /// The number of a newer version, and how the last look for one went.
+    pub newer: Option<&'a str>,
+    pub looked: &'static str,
+    /// This is the installed copy.
+    pub installed: bool,
+    /// What is wrong with the calendar.
+    pub calendar: &'static str,
 }
 
 pub struct Window {
@@ -125,7 +175,23 @@ fn row(i: usize) -> Rect {
     Rect::new(X, TOP + i as f32 * (ROW + 6.0), INNER, ROW)
 }
 
+fn welcome_items(w: &Welcome) -> Vec<Item> {
+    let close = Item { hit: Hit::Close, area: Rect::new(W - 46.0, 14.0, 32.0, 32.0), label: String::new(), note: String::new(), kind: Kind::Switch(false) };
+    let mut out = vec![close];
+    let first = usize::from(!w.can_install);
+    for (slot, i) in (first..QUESTIONS.len()).enumerate() {
+        let (label, note) = QUESTIONS[i];
+        out.push(Item { hit: Hit::Choice(i), area: Rect::new(24.0, 86.0 + slot as f32 * 56.0, W - 48.0, 50.0), label: label.into(), note: note.into(), kind: Kind::Switch(w.on[i]) });
+    }
+    let text = if w.can_install && w.on[0] { "Install and start" } else { "Start" };
+    out.push(Item { hit: Hit::Start, area: Rect::new(W - 184.0, 380.0, 160.0, 38.0), label: text.into(), note: String::new(), kind: Kind::Switch(true) });
+    out
+}
+
 fn items(view: &View, facts: &Facts) -> Vec<Item> {
+    if let Some(w) = &view.welcome {
+        return welcome_items(w);
+    }
     let c = facts.config;
     let browser = view.browser.as_ref().filter(|_| view.section == WALLPAPER);
     let mut rows = Vec::new();
@@ -138,6 +204,13 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             add(Hit::Command(id::GAME_MODE), "Game mode", "Hides the island and pauses the wallpaper", switch(c.game_mode));
             add(Hit::Command(id::ALERTS), "Battery and headphone messages", "Shown on the island for a moment", switch(c.alerts));
             add(Hit::Command(id::CLIPBOARD), "Clipboard history", "Kept in memory only. Turning it off forgets it all", switch(c.clipboard));
+            add(Hit::Command(id::UPDATES), "Tell me about new versions", "Asks GitHub once a day. Nothing is installed by itself", switch(c.updates));
+            let (note, text) = match facts.newer {
+                Some(v) => (format!("Version {v} is ready"), "Get it..."),
+                None if !facts.installed => ("Runs from where you saved it".into(), "Install..."),
+                None => (facts.looked.to_string(), "Check now"),
+            };
+            add(Hit::Command(id::VERSION), concat!("Synorama ", env!("CARGO_PKG_VERSION")), &note, button(text));
         }
         WALLPAPER if browser.is_some() => {}
         WALLPAPER => {
@@ -145,7 +218,12 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             add(Hit::Command(id::VIDEO), "Video file", &name, button("Choose..."));
             add(Hit::Command(id::LOW_FPS), "Lower frame rate", "Half as many frames, for less processor use", switch(c.low_fps));
         }
-        2 => {
+        LOOK => {
+            add(Hit::Command(id::THEME), "Theme", "The island, widgets and windows", button(THEMES[c.theme.min(2)]));
+            add(Hit::Command(id::ACCENT), "Accent color", "For buttons and bars", button(&accent_name(&c.accent)));
+            add(Hit::Command(id::SIZE), "Island size", "", button(crate::config::ISLAND[c.size.min(2)].0));
+        }
+        3 => {
             for (i, name) in crate::widgets::NAMES.iter().enumerate() {
                 add(Hit::Command(id::WIDGET + i), name, "", switch(c.widget_on[i]));
             }
@@ -200,6 +278,13 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             let town = c.town.split('|').next().unwrap_or("");
             add(Hit::Command(id::TOWN), "Weather", if town.is_empty() { "Off until you choose a town" } else { town }, button("Town..."));
             add(Hit::Command(id::UNITS), "Temperature", "", button(if c.fahrenheit { "°F" } else { "°C" }));
+            let note = match (c.calendar.is_empty(), facts.calendar) {
+                (true, _) => "Google, Outlook, iCloud or any .ics link",
+                (false, "") => "Connected. Read again every half hour",
+                (false, why) => why,
+            };
+            add(Hit::Command(id::CALENDAR), "Calendar", note, button(if c.calendar.is_empty() { "Add..." } else { "Change..." }));
+            add(Hit::Command(id::REMIND), "Say when an event is near", "Ten minutes before, never during games", switch(c.remind));
         }
     }
     let mut out = vec![Item { hit: Hit::Close, area: Rect::new(W - 46.0, 14.0, 32.0, 32.0), label: String::new(), note: String::new(), kind: Kind::Switch(false) }];
@@ -263,18 +348,24 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
 
 pub fn draw(p: &Painter, view: &View, facts: &Facts) {
     let (white, soft, accent) = (rgba(0xffffff, 1.0), rgba(0xffffff, 0.6), rgba(facts.accent, 1.0));
-    // Album colours are often pale; a white knob would vanish on those.
-    let light = 0.3 * accent.r + 0.59 * accent.g + 0.11 * accent.b > 0.6;
     p.offset(MARGIN, MARGIN);
     let all = Rect::new(0.0, 0.0, W, H);
     p.shadow(all, 20.0, MARGIN as i32 - 3);
-    p.gradient(all, 20.0, rgba(0x232328, 1.0), rgba(0x151518, 1.0));
+    p.gradient(all, 20.0, rgba(pick(0x232328, 0xfbfbfd), 1.0), rgba(pick(0x151518, 0xf0f0f4), 1.0));
     p.outline(Rect::new(0.5, 0.5, W - 1.0, H - 1.0), 20.0, rgba(0xffffff, 0.13));
-    p.round(Rect::new(X - 13.0, 1.0, 1.0, H - 2.0), 0.0, rgba(0xffffff, 0.07));
-    p.text("Synorama", Rect::new(24.0, 16.0, 130.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
+    if view.welcome.is_some() {
+        p.text("Welcome to Synorama", Rect::new(26.0, 18.0, 400.0, 30.0), 20.0, true, white, Align::Left, TEXT, false);
+        p.text("Choose what you would like. Everything can be changed later in the settings.", Rect::new(26.0, 48.0, W - 60.0, 22.0), 12.5, false, soft, Align::Left, TEXT, false);
+        p.text("Point at the top of the screen to open the island.", Rect::new(26.0, 380.0, 340.0, 38.0), 12.0, false, soft, Align::Left, TEXT, false);
+    } else {
+        p.round(Rect::new(X - 13.0, 1.0, 1.0, H - 2.0), 0.0, rgba(0xffffff, 0.07));
+        p.text("Synorama", Rect::new(24.0, 16.0, 130.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
+    }
     let browser = view.browser.as_ref().filter(|_| view.section == WALLPAPER);
     let (title, indent) = if browser.is_some() { ("Wallpaper Engine", 32.0) } else { (SECTIONS[view.section].0, 2.0) };
-    p.text(title, Rect::new(X + indent, 16.0, 300.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
+    if view.welcome.is_none() {
+        p.text(title, Rect::new(X + indent, 16.0, 300.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
+    }
 
     for item in items(view, facts) {
         let (r, hot) = (item.area, view.hover == Some(item.hit) || view.focus == Some(item.hit));
@@ -284,6 +375,13 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                     p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, 15.0, rgba(0xffffff, 0.14));
                 }
                 p.text(if item.hit == Hit::Back { "\u{E72B}" } else { "\u{E711}" }, r, 11.0, false, white, Align::Center, ICONS, false);
+            }
+            (Hit::Start, _) => {
+                p.round(r, r.h / 2.0, accent);
+                if hot {
+                    p.round(r, r.h / 2.0, rgba(ALWAYS_WHITE, 0.15));
+                }
+                p.text(&item.label, r, 13.5, true, self::on(accent), Align::Center, TEXT, false);
             }
             (Hit::Section(i), _) => {
                 let on = i == view.section;
@@ -329,7 +427,7 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
             (_, kind) => {
                 p.round(r, 12.0, rgba(0xffffff, if hot { 0.09 } else { 0.05 }));
                 let narrow = r.w < 300.0;
-                let wide = r.w - if !matches!(kind, Kind::Button(_)) { 84.0 } else if narrow { 128.0 } else { 190.0 };
+                let wide = r.w - if let Hit::Choice(_) = item.hit { 84.0 } else if !matches!(kind, Kind::Button(_)) { 84.0 } else if narrow { 128.0 } else { 190.0 };
                 if item.note.is_empty() {
                     p.text(&item.label, Rect::new(r.x + 16.0, r.y, wide, r.h), 13.5, false, white, Align::Left, TEXT, false);
                 } else {
@@ -340,7 +438,7 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                     Kind::Switch(on) => {
                         let track = Rect::new(r.x + r.w - 56.0, r.y + r.h / 2.0 - 11.0, 40.0, 22.0);
                         p.round(track, 11.0, if on { accent } else { rgba(0xffffff, 0.2) });
-                        p.circle(if on { track.x + 29.0 } else { track.x + 11.0 }, track.y + 11.0, 8.0, if on && light { rgba(0x000000, 0.85) } else { white });
+                        p.circle(if on { track.x + 29.0 } else { track.x + 11.0 }, track.y + 11.0, 8.0, if on { self::on(accent) } else { rgba(ALWAYS_WHITE, 1.0) });
                     }
                     Kind::Button(text) => {
                         let waiting = matches!(item.hit, Hit::Key(i) if view.capturing == Some(i));
@@ -374,6 +472,9 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
             let (track, h) = (298.0, 298.0 * DOWN as f32 / rows as f32);
             p.round(Rect::new(W - 13.0, TOP + (track - h) * b.scroll as f32 / (rows - DOWN) as f32, 4.0, h), 2.0, rgba(0xffffff, 0.25));
         }
+    }
+    if view.section == LOOK {
+        p.text("The accent color normally follows the cover of the song.", Rect::new(X + 2.0, row(3).y, INNER, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
     }
     if view.section == TASKBAR {
         for (i, line) in ["See-through also sets how strong the color is.", "Solid over apps: the normal look while a window is maximized."].iter().enumerate() {
@@ -436,6 +537,12 @@ pub fn window() -> Option<HWND> {
     with_app(|a| a.settings.as_ref().map(|s| s.hwnd)).flatten()
 }
 
+/// The first page. It asks before anything is sent or remembered.
+pub fn welcome() {
+    open();
+    with_app(|a| a.settings_view(|v| v.welcome = Some(Welcome { can_install: !install::is_this(), ..Default::default() })));
+}
+
 pub fn open() {
     unsafe {
         if let Some(h) = window() {
@@ -483,7 +590,7 @@ pub fn open_at(section: usize) {
 
 impl App {
     fn facts(&self) -> Facts<'_> {
-        Facts { config: &self.config, startup: crate::starts_with_windows(), keys_ok: self.keys_ok, accent: self.media.accent(), library: &self.extras.library }
+        Facts { config: &self.config, startup: crate::starts_with_windows(), keys_ok: self.keys_ok, accent: self.media.accent(), library: &self.extras.library, newer: self.extras.online.newer.as_deref(), looked: self.extras.online.looked, installed: self.installed, calendar: self.extras.online.agenda.trouble }
     }
 
     pub fn paint_settings(&self) {
@@ -544,10 +651,32 @@ impl App {
 
 /// Carries out a click. Runs while the app is free, because some commands open other windows.
 fn act(hwnd: HWND, hit: Hit) {
+    let asked = with_app(|a| a.settings.as_ref().and_then(|s| s.view.welcome.clone())).flatten();
     match hit {
         Hit::Close => unsafe {
             let _ = DestroyWindow(hwnd);
+            // Closing the first page means: no, thank you.
+            if asked.is_some() {
+                crate::welcomed(Welcome { can_install: false, on: [false; 5] });
+            }
         },
+        Hit::Choice(i) => {
+            with_app(|a| {
+                a.settings_view(|v| {
+                    if let Some(w) = &mut v.welcome {
+                        w.on[i] = !w.on[i];
+                    }
+                })
+            });
+        }
+        Hit::Start => {
+            let Some(w) = asked else { return };
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            crate::welcomed(w);
+        }
+        Hit::Section(_) if asked.is_some() => {}
         Hit::Section(i) => {
             with_app(|a| a.settings_view(|v| (v.section, v.capturing, v.problem, v.browser) = (i, None, "", None)));
         }
@@ -658,7 +787,9 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 VK_RETURN | VK_SPACE => {
                     // Holding the key down must not flip a switch over and over.
-                    if let Some(hit) = view.1.filter(|_| lparam.0 & (1 << 30) == 0) {
+                    let welcome = with_app(|a| a.settings.as_ref().is_some_and(|s| s.view.welcome.is_some())) == Some(true);
+                    let usual = (welcome && code == VK_RETURN.0 as u32).then_some(Hit::Start);
+                    if let Some(hit) = view.1.or(usual).filter(|_| lparam.0 & (1 << 30) == 0) {
                         act(hwnd, hit);
                     }
                 }
@@ -672,7 +803,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         let Some(s) = &a.settings else { return };
                         // The controls first, the close button last.
                         let mut hits: Vec<Hit> = items(&s.view, &a.facts()).iter().map(|i| i.hit).collect();
-                        hits.rotate_left(1 + SECTIONS.len());
+                        hits.rotate_left(if s.view.welcome.is_some() { 1 } else { 1 + SECTIONS.len() });
                         let n = hits.len();
                         let next = match s.view.focus.and_then(|f| hits.iter().position(|h| *h == f)) {
                             Some(at) => (at + if back { n - 1 } else { 1 }) % n,
@@ -708,7 +839,7 @@ mod tests {
     #[test]
     fn controls_fit_and_do_not_overlap() {
         let config = Config::load(1920, 1.0);
-        let facts = Facts { config: &config, startup: false, keys_ok: [true, false], accent: 0xffffff, library: &Library::sample() };
+        let facts = Facts { config: &config, startup: false, keys_ok: [true, false], accent: 0xffffff, library: &Library::sample(), newer: None, looked: "", installed: true, calendar: "" };
         let mut seen = Vec::new();
         for section in 0..SECTIONS.len() {
             let all = items(&View { section, ..Default::default() }, &facts);
@@ -725,6 +856,15 @@ mod tests {
                 }
             }
         }
+        for can_install in [true, false] {
+            let all = items(&View { welcome: Some(Welcome { can_install, ..Default::default() }), ..Default::default() }, &facts);
+            assert_eq!(all.len(), if can_install { 7 } else { 6 });
+            for (i, a) in all.iter().enumerate() {
+                let r = a.area;
+                assert!(r.x + r.w <= W - 12.0 && r.y + r.h <= H - 12.0, "{:?}", a.hit);
+                assert!(all[i + 1..].iter().all(|b| r.x + r.w <= b.area.x || b.area.x + b.area.w <= r.x || r.y + r.h <= b.area.y || b.area.y + b.area.h <= r.y), "{:?}", a.hit);
+            }
+        }
         for (count, scroll) in [(0, 0), (5, 0), (41, 0), (41, 8)] {
             let mut browser = Browser::sample(count);
             browser.scroll = scroll;
@@ -739,7 +879,7 @@ mod tests {
             }
         }
         // Everything the old tray menu could do is still reachable.
-        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 413, 414, 415, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
+        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 413, 414, 415, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325, 500, 501, 502, 510, 511, 520, 521] {
             assert!(seen.contains(&id), "{id} is missing");
         }
     }

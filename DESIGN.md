@@ -15,10 +15,14 @@ Native Rust was chosen.
   see-through. What was there before is remembered, and Undo puts it back.
 - Settings window (from the tray menu, or by starting Synorama again).
 - Media page: downloads, requests and upcoming releases from Radarr and Sonarr.
+- Calendar: events from a private .ics link, on their own page, the calendar widget and ten minutes before they start.
+- Look: everything is written for the dark look; `draw.rs` turns white into ink for the light one.
+- Installing: the program copies itself to `%LOCALAPPDATA%\Programs\Synorama`, and removes itself with `--uninstall`.
 - Two shortcuts: open the island, open clipboard history and paste from it. Registered with Windows, never
   a keyboard hook, and released during games and full screen.
 
-**Rules:** network only in online.rs (weather for a typed town; lyrics while their page is open) and library.rs
+**Rules:** network only in online.rs (weather for a typed town; lyrics while their page is open; the calendar link, which is encrypted like the API keys;
+once a day the newest version number from GitHub, if the user agreed) and library.rs
 (the user's own Radarr and Sonarr, plus posters from TMDB and TheTVDB; API keys are encrypted with Windows' DPAPI
 and sent only to the typed address, redirects are never followed), no admin rights to run, no injection into other programs,
 with one exception the user asked for: the see-through taskbar. When it is on, Explorer loads a small helper (`app/clear`)
@@ -27,6 +31,6 @@ nothing else, puts it back when Synorama ends or crashes, and is never loaded wh
 
 **Layout:** `app/src` - `main.rs` (windows, tray, timers), `draw.rs` (Direct2D), `system.rs`
 (volume, stats, media, full screen), `island.rs`, `widgets.rs`, `wallpaper.rs`, `config.rs`,
-`engine.rs` (Wallpaper Engine), `taskbar.rs`, `keys.rs` (shortcuts), `settings.rs`, `pages.rs` (the island's extra pages).
+`calendar.rs` (reading .ics), `install.rs`, `engine.rs` (Wallpaper Engine), `taskbar.rs`, `keys.rs` (shortcuts), `settings.rs`, `pages.rs` (the island's extra pages).
 
 **History:** this folder is a git repository. Personal files and builds are ignored.

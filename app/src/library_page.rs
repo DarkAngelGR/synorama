@@ -56,7 +56,7 @@ pub fn draw(p: &Painter, l: &Library, look: &Look) {
         p.text("Works with your own Radarr and Sonarr", Rect::new(LEFT + 20.0, 110.0, OPEN_W - 40.0, 20.0), 11.5, false, soft, Align::Center, TEXT, false);
         let r = connect();
         p.round(r, r.h / 2.0, accent);
-        p.text("Connect...", r, 11.5, true, rgba(0x000000, 1.0), Align::Center, TEXT, false);
+        p.text("Connect...", r, 11.5, true, on(accent), Align::Center, TEXT, false);
         return;
     }
     for (i, (view, name)) in VIEWS.iter().enumerate() {
@@ -151,7 +151,7 @@ fn requests(p: &Painter, l: &Library, look: &Look) {
         }
         if matches!(f.step, Step::Owned | Step::Done) {
             p.circle(r.x + r.w - 10.0, r.y + 10.0, 8.0, rgba(0x000000, 0.75));
-            p.text("\u{E73E}", Rect::new(r.x + r.w - 18.0, r.y + 2.0, 16.0, 16.0), 9.0, false, accent, Align::Center, ICONS, false);
+            p.text("\u{E73E}", Rect::new(r.x + r.w - 18.0, r.y + 2.0, 16.0, 16.0), 9.0, false, rgba(ALWAYS_WHITE, 1.0), Align::Center, ICONS, false);
         }
         if on || look.hover == Some(Hit::Found(i)) {
             let edge = if on { accent } else { rgba(0xffffff, 0.5) };
@@ -200,5 +200,5 @@ fn requests(p: &Painter, l: &Library, look: &Look) {
     if can {
         p.round(line, line.h / 2.0, accent);
     }
-    p.text(text, line, 11.5, true, if can { rgba(0x000000, 1.0) } else { soft }, Align::Center, TEXT, false);
+    p.text(text, line, 11.5, true, if can { on(accent) } else { soft }, Align::Center, TEXT, false);
 }

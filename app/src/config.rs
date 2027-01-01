@@ -41,7 +41,26 @@ pub struct Config {
     pub episodes: String,
     /// Say when a download is ready.
     pub ready: bool,
+    /// 0 = dark, 1 = light, 2 = as Windows
+    pub theme: usize,
+    /// "" = from the cover, "accent" = as Windows, or "RRGGBB"
+    pub accent: String,
+    pub size: usize,
+    /// The calendar link, encrypted. Whoever has the link can read the calendar.
+    pub calendar: String,
+    /// Say when an event is about to start.
+    pub remind: bool,
+    /// Ask GitHub once a day for the number of the newest version. Then the day it was last asked,
+    /// and the version the user has been told about.
+    pub updates: bool,
+    pub checked: i64,
+    pub told: String,
+    /// The first questions have been answered. Until then nothing is sent or remembered.
+    pub welcomed: bool,
 }
+
+/// How large the island can be.
+pub const ISLAND: [(&str, f32); 3] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2)];
 
 pub fn folder() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
@@ -83,8 +102,20 @@ impl Config {
             servers: Default::default(),
             episodes: "all".into(),
             ready: true,
+            theme: 0,
+            accent: String::new(),
+            size: 1,
+            calendar: String::new(),
+            remind: true,
+            updates: true,
+            checked: 0,
+            told: String::new(),
+            welcomed: false,
         };
-        let text = fs::read_to_string(folder().join("config.ini")).unwrap_or_default();
+        let text = fs::read_to_string(folder().join("config.ini"));
+        // Settings from before there was a welcome: this is no newcomer.
+        c.welcomed = text.is_ok();
+        let text = text.unwrap_or_default();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             match key {
@@ -109,6 +140,15 @@ impl Config {
                 "key_clipboard" => c.keys[keys::CLIPBOARD] = Key::load(value),
                 "episodes" => c.episodes = value.to_string(),
                 "ready" => c.ready = value == "1",
+                "theme" => c.theme = value.parse().unwrap_or(0).min(2),
+                "accent" => c.accent = value.to_string(),
+                "size" => c.size = value.parse().unwrap_or(1).min(ISLAND.len() - 1),
+                "calendar" => c.calendar = value.to_string(),
+                "remind" => c.remind = value == "1",
+                "updates" => c.updates = value == "1",
+                "checked" => c.checked = value.parse().unwrap_or(0),
+                "told" => c.told = value.to_string(),
+                "welcomed" => c.welcomed = value == "1",
                 _ => {
                     for (i, name) in library::NAMES.iter().enumerate() {
                         let server = &mut c.servers[i];
@@ -147,6 +187,8 @@ impl Config {
         out += &format!("engine={}\nfade={}\nfade_desktop={}\ntaskbar={}\n", self.engine, self.fade, self.fade_desktop as u8, self.taskbar.0);
         out += &format!("blur={}\ncolour={}\n", self.blur as u8, self.colour);
         out += &format!("episodes={}\nready={}\n", self.episodes, self.ready as u8);
+        out += &format!("theme={}\naccent={}\nsize={}\ncalendar={}\nremind={}\n", self.theme, self.accent, self.size, self.calendar, self.remind as u8);
+        out += &format!("updates={}\nchecked={}\ntold={}\nwelcomed={}\n", self.updates as u8, self.checked, self.told, self.welcomed as u8);
         for (name, s) in library::NAMES.iter().zip(&self.servers).filter(|(_, s)| s.used()) {
             let name = name.to_lowercase();
             out += &format!("{name}={}\n{name}_key={}\n{name}_quality={}\n{name}_folder={}\n", s.address, s.sealed, s.quality, s.folder);

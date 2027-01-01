@@ -17,6 +17,7 @@ mod mixer;
 mod notes;
 mod online;
 mod pages;
+mod pictures;
 mod power;
 mod scenes;
 mod settings;
@@ -2227,6 +2228,9 @@ fn run() -> Result<()> {
         }
         if first.as_deref() == Some("--clear-taskbar") {
             return taskbar::load_helper();
+        }
+        if first.as_deref() == Some("--pictures") {
+            return pictures::make(std::path::Path::new(&args.next().unwrap_or_else(|| "pictures".into())));
         }
         if first.as_deref() == Some("--snapshot") {
             let folder = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));

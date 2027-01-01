@@ -10,7 +10,6 @@ fn main() {
     let cargo = std::env::var("CARGO").unwrap();
     let built = std::process::Command::new(cargo)
         .args(["build", "--release", "--manifest-path", &format!("{dir}\\clear\\Cargo.toml"), "--target-dir", &format!("{out}\\clear")])
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .status();
     assert!(built.is_ok_and(|s| s.success()), "the taskbar helper did not build");
     println!("cargo:rerun-if-changed=clear/src");

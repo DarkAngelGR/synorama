@@ -2,6 +2,8 @@
 name = "synorama"
 version = "1.0.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/DarkAngelGR/synorama"
 
 [dependencies]
 windows-core = "0.61"

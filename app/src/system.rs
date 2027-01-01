@@ -203,6 +203,21 @@ impl Media {
         }
     }
 
+    /// A song that does not exist, for pictures.
+    pub fn sample(f: &Factories) -> Media {
+        let art: Vec<u8> = crate::scenes::still(1, ART as i32, ART as i32).iter().flat_map(|p| (p | 255 << 24).to_le_bytes()).collect();
+        let step = ART / BLUR;
+        let blur = (0..BLUR * BLUR).flat_map(|i| {
+            let at = ((i / BLUR * step * ART + i % BLUR * step) * 4) as usize;
+            [art[at], art[at + 1], art[at + 2], 255]
+        });
+        let (accent, blur) = (accent_of(&art), blur.collect());
+        let new = Snapshot { version: 1, art_version: 1, title: "Harbour Lights".into(), artist: "The Night Trains".into(), playing: true, length: 214.0, position: 83.0, art: Some(Arc::new(art)), blur: Some(Arc::new(blur)), accent, ..Default::default() };
+        let mut media = Media { shared: Arc::new(Mutex::new(new)), commands: channel().0, seen: Snapshot::default(), title: String::new(), artist: String::new(), playing: false, length: 0.0, art: None, blur: None };
+        media.refresh(f);
+        media
+    }
+
     pub fn has_song(&self) -> bool {
         !self.title.is_empty()
     }

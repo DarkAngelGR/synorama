@@ -486,7 +486,6 @@ impl Surface {
         }
     }
 
-    #[cfg(test)]
     pub fn pixels(&self) -> Vec<u32> {
         self.raw().to_vec()
     }

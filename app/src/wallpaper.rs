@@ -123,7 +123,9 @@ impl Wallpaper {
                 attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
                 attributes.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, hwnd.0 as u64)?;
                 let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-                let engine = factory.CreateInstance(0, &attributes)?;
+                // Keep few frames waiting, and do not decode sound that is never played.
+                let lean = (MF_MEDIA_ENGINE_REAL_TIME_MODE.0 | MF_MEDIA_ENGINE_FORCEMUTE.0) as u32;
+                let engine = factory.CreateInstance(lean, &attributes)?;
                 engine.SetMuted(true)?;
                 engine.SetLoop(true)?;
                 engine.SetAutoPlay(true)?;
@@ -271,5 +273,50 @@ fn starfield(p: &Painter, w: f32, h: f32, t: f32) {
             p.glow(sx, y * h, 9.0, rgba(color, 0.30 * twinkle));
         }
         p.circle(sx, y * h, 0.6 + depth * 1.6, rgba(color, (0.25 + depth * 0.75) * twinkle));
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    /// Plays a video behind the desktop icons for some seconds and counts frames.
+    /// NOTCH_VIDEO=path cargo test -- --ignored --nocapture live_video
+    #[test]
+    #[ignore]
+    fn live_video_plays_smoothly() {
+        unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let video = std::env::var("NOTCH_VIDEO").expect("NOTCH_VIDEO");
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: w!("NotchWallpaper"), ..Default::default() });
+            let w = Wallpaper::new(4, &video, 1920, 1080).unwrap();
+            let Content::Video(engine) = &w.content else { panic!("not a video") };
+            let extra: IMFMediaEngineEx = engine.cast().unwrap();
+            let count = |s| extra.GetStatistics(s).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(0);
+            // The counters start again on every loop, so add up the steps.
+            let (mut shown, mut dropped, mut last, mut longest, mut moved) = (0, 0, (0, 0), 0.0f32, std::time::Instant::now());
+            let (began, mut message) = (std::time::Instant::now(), MSG::default());
+            while began.elapsed().as_secs() < 12 {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                let now = (count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED), count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED));
+                shown += if now.0 >= last.0 { now.0 - last.0 } else { now.0 };
+                dropped += if now.1 >= last.1 { now.1 - last.1 } else { now.1 };
+                if now.0 != last.0 {
+                    if shown > 10 {
+                        longest = longest.max(moved.elapsed().as_secs_f32());
+                    }
+                    moved = std::time::Instant::now();
+                }
+                last = now;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            println!("{shown} frames in 12 s, {dropped} dropped, longest wait {longest:.2} s");
+            assert!(shown > 300 && dropped * 50 <= shown);
+        }
     }
 }

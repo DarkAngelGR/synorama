@@ -14,6 +14,7 @@ mod online;
 mod pages;
 mod power;
 mod shelf;
+mod shrink;
 mod system;
 mod town;
 mod wallpaper;
@@ -48,6 +49,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_NOTES_SAVED: u32 = WM_APP + 2;
 const WM_MIXER: u32 = WM_APP + 3;
 const WM_ONLINE: u32 = WM_APP + 4;
+const WM_SHRUNK: u32 = WM_APP + 5;
 const WM_MOUSE_LEFT: u32 = 0x02A3; // WM_MOUSELEAVE
 
 const TICK: usize = 1; // 500 ms: refresh information
@@ -108,6 +110,9 @@ struct App {
     full: bool,
     /// The wallpaper has been let go until then.
     resting: bool,
+    /// The copy of the video that has been made or tried, so it is done only once.
+    copy_tried: Option<std::path::PathBuf>,
+    playing_copy: Option<std::path::PathBuf>,
     /// The screen is locked, off or the PC is going to sleep.
     asleep: [bool; 3],
     covered: bool,
@@ -199,6 +204,7 @@ impl App {
     fn update_state(&mut self) {
         let (full, covered) = if self.sleeping() { (true, true) } else { system::screen_state() };
         let quiet = full || self.config.game_mode;
+        shrink::WAIT.store(quiet, std::sync::atomic::Ordering::Relaxed);
         self.covered = covered || quiet;
         if let Some(w) = &mut self.wallpaper {
             w.set_paused(self.covered);
@@ -269,8 +275,16 @@ impl App {
             self.paint_island();
         }
         if wallpaper::VIDEO_FAILED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            self.balloon("That video could not be played. Showing Waves instead.");
-            self.set_wallpaper(1);
+            if let Some(copy) = self.playing_copy.take() {
+                // Only the copy is bad: go back to the original.
+                self.wallpaper = None;
+                let _ = std::fs::remove_file(&copy);
+                self.copy_tried = Some(copy);
+                self.set_wallpaper(4);
+            } else {
+                self.balloon("That video could not be played. Showing Waves instead.");
+                self.set_wallpaper(1);
+            }
         }
         // Explorer may have restarted and taken the wallpaper window with it.
         let lost = self.wallpaper.as_ref().is_some_and(|w| unsafe { !IsWindow(Some(w.hwnd)).as_bool() });
@@ -278,6 +292,33 @@ impl App {
             self.wallpaper = None;
             self.set_wallpaper(self.config.wallpaper);
         }
+    }
+
+    /// The screen-sized copy of the chosen video if there is one. Otherwise the video itself,
+    /// while a copy is made in the background.
+    fn video_to_play(&mut self) -> String {
+        self.playing_copy = None;
+        let video = std::path::PathBuf::from(&self.config.video);
+        let Some(copy) = shrink::place(&video, self.screen) else { return self.config.video.clone() };
+        if copy.is_file() {
+            self.playing_copy = Some(copy.clone());
+            return copy.to_string_lossy().into_owned();
+        }
+        if self.copy_tried.as_ref() != Some(&copy) {
+            self.copy_tried = Some(copy.clone());
+            let (screen, main) = (self.screen, self.main.0 as isize);
+            std::thread::spawn(move || match shrink::make(&video, &copy, screen) {
+                Ok(shrink::Outcome::Made) => {
+                    shrink::tidy(Some(&copy));
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(main as _)), WM_SHRUNK, WPARAM(0), LPARAM(0));
+                    }
+                }
+                Ok(shrink::Outcome::Fine) => shrink::tidy(None),
+                Err(e) => config::log(&format!("could not make a smaller copy of the video, playing it as it is: {e}")),
+            });
+        }
+        self.config.video.clone()
     }
 
     /// Switches wallpaper, keeping the old one if the new one cannot start.
@@ -292,7 +333,8 @@ impl App {
                 }
             }
         } else {
-            match Wallpaper::new(choice, &self.config.video, self.screen.0, self.screen.1) {
+            let video = if choice == 4 { self.video_to_play() } else { String::new() };
+            match Wallpaper::new(choice, &video, self.screen.0, self.screen.1) {
                 Ok(mut w) => {
                     w.frame(0.0);
                     w.set_paused(self.covered);
@@ -1095,6 +1137,13 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 a.paint_island();
             });
         }
+        WM_SHRUNK => {
+            with_app(|a| {
+                if a.config.wallpaper == 4 && a.playing_copy.is_none() && !a.resting {
+                    a.set_wallpaper(4);
+                }
+            });
+        }
         WM_ONLINE => {
             with_app(|a| {
                 if a.extras.online.collect() {
@@ -1496,6 +1545,8 @@ fn run() -> Result<()> {
             quiet: false,
             full: false,
             resting: false,
+            copy_tried: None,
+            playing_copy: None,
             asleep: [false; 3],
             covered: false,
             tracking: false,

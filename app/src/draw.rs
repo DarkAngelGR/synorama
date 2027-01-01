@@ -234,6 +234,21 @@ impl Painter<'_> {
         }
     }
 
+    /// Stretches a tiny picture across a rounded rectangle, giving a soft wash of its colours.
+    pub fn wash(&self, source: &IWICBitmapSource, r: Rect, radius: f32, strength: f32) {
+        unsafe {
+            let Ok(bitmap) = self.rt.CreateBitmapFromWicBitmap(source, None) else { return };
+            let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, None, None) else { return };
+            let size = bitmap.GetSize();
+            // Reach from the centre of the first pixel to the centre of the last.
+            let (sx, sy) = (r.w / (size.width - 1.0).max(1.0), r.h / (size.height - 1.0).max(1.0));
+            brush.SetTransform(&Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: r.x - sx / 2.0, M32: r.y - sy / 2.0 });
+            brush.SetOpacity(strength * self.opacity.get());
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+    }
+
     /// Album art with rounded corners, or a placeholder.
     pub fn art(&self, art: Option<&IWICBitmapSource>, r: Rect, radius: f32) {
         self.round(r, radius, rgba(0x2c2c2e, 1.0));

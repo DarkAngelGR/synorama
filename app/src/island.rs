@@ -110,12 +110,24 @@ impl Island {
         let body = self.body();
         let radius = if self.h < 44.0 { self.h / 2.0 } else { 32.0 };
         p.round(body, radius, rgba(0x000000, 1.0));
-        p.outline(Rect::new(body.x + 0.5, body.y + 0.5, body.w - 1.0, body.h - 1.0), radius, rgba(0xffffff, 0.12));
         p.clip(body);
         let time = format!("{:02}:{:02}", now.wHour, now.wMinute);
         let white = rgba(0xffffff, 1.0);
         let grey = rgba(GREY, 1.0);
         let accent = rgba(media.accent(), 1.0);
+        let lit = media.has_song() && (self.open || media.playing);
+        if lit {
+            if let Some(blur) = &media.blur {
+                // Gently breathes while the music plays.
+                let pulse = if media.playing { 0.05 * (seconds * 1.6).sin() } else { 0.0 };
+                p.wash(blur, body, radius, 0.72 + pulse);
+                p.gradient(body, radius, rgba(0x000000, 0.22), rgba(0x000000, 0.68));
+            }
+        }
+        let edge = Rect::new(body.x + 0.75, body.y + 0.75, body.w - 1.5, body.h - 1.5);
+        let edge_color = if lit { rgba(media.accent(), 0.65) } else { rgba(0xffffff, 0.12) };
+        p.outline(edge, radius, edge_color);
+        let soft = if lit { rgba(0xffffff, 0.72) } else { grey };
 
         if self.open && self.w > 300.0 {
             // Fade the contents in as the island finishes growing.
@@ -124,17 +136,17 @@ impl Island {
             if media.has_song() {
                 p.art(media.art.as_ref(), Rect::new(LEFT + 20.0, 20.0, 66.0, 66.0), 14.0);
                 p.text(&media.title, Rect::new(LEFT + 100.0, 28.0, 238.0, 24.0), 15.0, true, white, Align::Left, TEXT, false);
-                p.text(&media.artist, Rect::new(LEFT + 100.0, 52.0, 238.0, 20.0), 12.5, false, grey, Align::Left, TEXT, false);
+                p.text(&media.artist, Rect::new(LEFT + 100.0, 52.0, 238.0, 20.0), 12.5, false, soft, Align::Left, TEXT, false);
                 p.equalizer(LEFT + 354.0, 40.0, 20.0, seconds, media.playing, accent);
                 if media.length > 0.0 {
                     let at = media.position();
-                    p.text(&clock_time(at), Rect::new(LEFT + 20.0, 94.0, 44.0, 18.0), 10.5, false, grey, Align::Left, TEXT, false);
+                    p.text(&clock_time(at), Rect::new(LEFT + 20.0, 94.0, 44.0, 18.0), 10.5, false, soft, Align::Left, TEXT, false);
                     p.bar(Rect::new(LEFT + 66.0, 101.0, OPEN_W - 132.0, 4.0), (at / media.length) as f32, accent);
-                    p.text(&clock_time(media.length), Rect::new(LEFT + OPEN_W - 64.0, 94.0, 44.0, 18.0), 10.5, false, grey, Align::Right, TEXT, false);
+                    p.text(&clock_time(media.length), Rect::new(LEFT + OPEN_W - 64.0, 94.0, 44.0, 18.0), 10.5, false, soft, Align::Right, TEXT, false);
                 }
             } else {
                 p.text(&time, Rect::new(LEFT + 22.0, 14.0, 150.0, 48.0), 34.0, true, white, Align::Left, TEXT, false);
-                p.text(&date, Rect::new(LEFT + 150.0, 20.0, 228.0, 36.0), 13.0, false, grey, Align::Right, TEXT, false);
+                p.text(&date, Rect::new(LEFT + 150.0, 20.0, 228.0, 36.0), 13.0, false, soft, Align::Right, TEXT, false);
             }
 
             let (level, muted) = system::volume();
@@ -144,13 +156,13 @@ impl Island {
                     Hit::Volume => {
                         let thickness = if hovered { 8.0 } else { 6.0 };
                         let bar = Rect::new(r.x, r.y + (r.h - thickness) / 2.0, r.w, thickness);
-                        p.bar(bar, level, rgba(0xffffff, if muted { 0.35 } else { 0.95 }));
+                        p.bar(bar, level, if muted { rgba(0xffffff, 0.35) } else { accent });
                         let label = if muted { "Muted".to_string() } else { format!("{}%", (level * 100.0).round()) };
-                        p.text(&label, Rect::new(r.x + r.w + 6.0, r.y, 44.0, r.h), 12.0, false, grey, Align::Right, TEXT, false);
+                        p.text(&label, Rect::new(r.x + r.w + 6.0, r.y, 44.0, r.h), 12.0, false, soft, Align::Right, TEXT, false);
                     }
                     Hit::Play => {
                         let grow = if hovered { 1.5 } else { 0.0 };
-                        p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0 + grow, white);
+                        p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0 + grow, accent);
                         let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
                         p.text(icon, r, 16.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
                     }
@@ -171,9 +183,9 @@ impl Island {
 
             let footer = body.y + self.h.min(self.target(media).1) - 30.0;
             let left = if media.has_song() { format!("{date}  ·  {time}") } else { "Notch".to_string() };
-            p.text(&left, Rect::new(LEFT + 22.0, footer, 220.0, 22.0), 11.0, false, grey, Align::Left, TEXT, false);
+            p.text(&left, Rect::new(LEFT + 22.0, footer, 220.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
             let right = format!("CPU {}%   ·   RAM {}%", stats.cpu, stats.memory);
-            p.text(&right, Rect::new(LEFT + 160.0, footer, 218.0, 22.0), 11.0, false, grey, Align::Right, TEXT, false);
+            p.text(&right, Rect::new(LEFT + 160.0, footer, 218.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);
             p.opacity.set(1.0);
         } else if media.playing && self.w > 190.0 {
             let middle = body.y + body.h / 2.0;

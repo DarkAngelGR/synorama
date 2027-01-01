@@ -109,7 +109,6 @@ fn now_playing(p: &Painter, media: &Media, seconds: f32) {
     p.art(media.art.as_ref(), Rect::new(16.0, 16.0, 62.0, 62.0), 13.0);
     p.text(&media.title, Rect::new(90.0, 24.0, 130.0, 24.0), 13.5, true, white, Align::Left, TEXT, false);
     p.text(&media.artist, Rect::new(90.0, 47.0, 150.0, 20.0), 12.0, false, grey, Align::Left, TEXT, false);
-    p.equalizer(w - 34.0, 32.0, 14.0, seconds, media.playing, accent);
     if media.length > 0.0 {
         let at = media.position();
         p.bar(Rect::new(18.0, 90.0, w - 36.0, 4.0), (at / media.length) as f32, accent);

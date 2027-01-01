@@ -25,8 +25,9 @@ impl Config {
         let mut c = Config {
             wallpaper: 1,
             video: String::new(),
-            widget_on: [true; WIDGETS],
-            widget_pos: [(x, 56), (x, 376), (x, 544), (x, 698)],
+            // Now playing starts off: the island already shows the song.
+            widget_on: [true, false, true, true],
+            widget_pos: [(x, 56), (x, 376), (x, 376), (x, 530)],
         };
         let text = fs::read_to_string(folder().join("config.ini")).unwrap_or_default();
         for line in text.lines() {

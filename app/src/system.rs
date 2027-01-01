@@ -90,6 +90,8 @@ pub struct Media {
     pub artist: String,
     pub playing: bool,
     pub art: Option<IWICBitmapSource>,
+    /// The art shrunk to a few pixels; stretched back up it reads as a blur.
+    pub blur: Option<IWICBitmapSource>,
     art_for: String,
     /// A bright colour taken from the album art.
     accent: Option<u32>,
@@ -128,6 +130,7 @@ impl Media {
             self.artist.clear();
             self.playing = false;
             self.art = None;
+            self.blur = None;
             self.art_for.clear();
             self.accent = None;
             self.length = 0.0;
@@ -148,6 +151,7 @@ impl Media {
             // Art can arrive a moment after the title, so only remember success.
             self.art = p.Thumbnail().and_then(|t| decode(f, &t.OpenReadAsync()?.get()?)).ok();
             self.accent = self.art.as_ref().and_then(accent_of);
+            self.blur = self.art.as_ref().and_then(|a| shrink(f, a, 5).ok());
             if self.art.is_some() {
                 self.art_for = key;
             }
@@ -210,6 +214,14 @@ fn decode(f: &Factories, stream: &windows::Storage::Streams::IRandomAccessStream
         // Copy into memory so it no longer depends on the byte buffer.
         let bitmap = f.wic.CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)?;
         bitmap.cast()
+    }
+}
+
+fn shrink(f: &Factories, art: &IWICBitmapSource, side: u32) -> Result<IWICBitmapSource> {
+    unsafe {
+        let scaler = f.wic.CreateBitmapScaler()?;
+        scaler.Initialize(art, side, side, WICBitmapInterpolationModeFant)?;
+        f.wic.CreateBitmapFromSource(&scaler, WICBitmapCacheOnLoad)?.cast()
     }
 }
 

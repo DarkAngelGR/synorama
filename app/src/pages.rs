@@ -3,6 +3,8 @@ use crate::clip::{self, Clips};
 use crate::clock::{Clock, Kind, PRESETS};
 use crate::draw::*;
 use crate::island::{clock_time, Hit, DAYS, LEFT, OPEN_W};
+use crate::library::Library;
+use crate::library_page;
 use crate::mixer::Mixer;
 use crate::online::{describe, line_at, Lyrics, Online};
 use crate::shelf::Shelf;
@@ -16,17 +18,20 @@ pub enum Page {
     Sound,
     Timer,
     Weather,
+    /// Radarr and Sonarr.
+    Library,
     /// Reached from the home page rather than a tab.
     Lyrics,
 }
 
-pub const TABS: [(Page, &str); 6] = [
+pub const TABS: [(Page, &str); 7] = [
     (Page::Home, "\u{E80F}"),
     (Page::Clipboard, "\u{E77F}"),
     (Page::Shelf, "\u{E8B7}"),
     (Page::Sound, "\u{E9E9}"),
     (Page::Timer, "\u{E916}"),
     (Page::Weather, "\u{E706}"),
+    (Page::Library, "\u{E8B2}"),
 ];
 
 /// Everything the pages show.
@@ -39,6 +44,7 @@ pub struct Extras {
     pub shelf: Shelf,
     pub mixer: Mixer,
     pub online: Online,
+    pub library: Library,
 }
 
 const ROWS: usize = 5;
@@ -66,7 +72,7 @@ fn lyric_place(lines: &[(f64, String)], at: f64) -> f32 {
     }
 }
 
-fn row(i: usize) -> Rect {
+pub fn row(i: usize) -> Rect {
     Rect::new(LEFT + 14.0, LIST + i as f32 * ROW, OPEN_W - 28.0, ROW - 2.0)
 }
 
@@ -102,6 +108,7 @@ pub fn furthest(page: Page, x: &Extras) -> usize {
     match page {
         Page::Clipboard => x.clips.items.len().saturating_sub(ROWS),
         Page::Shelf => x.shelf.items.len().div_ceil(ACROSS).saturating_sub(2),
+        Page::Library => library_page::furthest(&x.library),
         Page::Sound => (x.mixer.devices.len() + x.mixer.apps.len()).saturating_sub(ROWS),
         Page::Lyrics => match &x.online.lyrics {
             Lyrics::Plain(lines) => lines.len().saturating_sub(LYRIC_ROWS),
@@ -121,6 +128,7 @@ pub fn buttons(page: Page, scroll: usize, x: &Extras, clock: &Clock) -> Vec<(Hit
     let mut v = Vec::new();
     match page {
         Page::Home => {}
+        Page::Library => v = library_page::buttons(&x.library, scroll),
         Page::Weather => {
             v.push((Hit::Units, chip(0.0, 40.0)));
             v.push((Hit::Town, if x.online.town.is_some() { chip(46.0, 60.0) } else { Rect::new(LEFT + OPEN_W / 2.0 - 60.0, 146.0, 120.0, 28.0) }));
@@ -198,13 +206,13 @@ pub struct Look<'a> {
     pub picked: Option<usize>,
 }
 
-const SOFT: (u32, f32) = (0xffffff, 0.66);
+pub const SOFT: (u32, f32) = (0xffffff, 0.66);
 
 fn heading(p: &Painter, text: &str) {
     p.text(text, Rect::new(LEFT + 22.0, 14.0, 180.0, 24.0), 14.0, true, rgba(0xffffff, 1.0), Align::Left, TEXT, false);
 }
 
-fn empty(p: &Painter, icon: &str, text: &str) {
+pub fn empty(p: &Painter, icon: &str, text: &str) {
     let soft = rgba(SOFT.0, SOFT.1);
     p.text(icon, Rect::new(LEFT, 74.0, OPEN_W, 36.0), 26.0, false, soft, Align::Center, ICONS, false);
     p.text(text, Rect::new(LEFT + 20.0, 114.0, OPEN_W - 40.0, 22.0), 12.5, false, soft, Align::Center, TEXT, false);
@@ -215,7 +223,7 @@ fn small_cross(p: &Painter, r: Rect, hot: bool) {
 }
 
 /// A thin marker showing there is more above or below.
-fn scrollbar(p: &Painter, look: &Look, furthest: usize) {
+pub fn scrollbar(p: &Painter, look: &Look, furthest: usize) {
     if furthest > 0 {
         let (track, shown) = (ROWS as f32 * ROW - 4.0, ROWS as f32);
         let h = (track * shown / (shown + furthest as f32)).max(18.0);
@@ -235,6 +243,7 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
     };
     match page {
         Page::Home => return,
+        Page::Library => return library_page::draw(p, &x.library, look),
         Page::Weather => weather(p, &x.online),
         Page::Lyrics => lyrics(p, &x.online, look),
         Page::Clipboard => {

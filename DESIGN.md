@@ -10,10 +10,13 @@ Native Rust was chosen.
 - Widgets: clock and calendar, now playing, system, quick notes. Draggable, each can be turned off.
 - Live wallpapers: built-in animations plus the user's own video. Paused when covered or full screen.
 - Settings window (from the tray menu, or by starting Notch again).
+- Media page: downloads, requests and upcoming releases from Radarr and Sonarr.
 - Two shortcuts: open the island, open clipboard history and paste from it. Registered with Windows, never
   a keyboard hook, and released during games and full screen.
 
-**Rules:** network only in online.rs (weather for a typed town; lyrics while their page is open), no admin rights to run, no injection into other programs.
+**Rules:** network only in online.rs (weather for a typed town; lyrics while their page is open) and library.rs
+(the user's own Radarr and Sonarr, plus posters from TMDB and TheTVDB; API keys are encrypted with Windows' DPAPI
+and sent only to the typed address, redirects are never followed), no admin rights to run, no injection into other programs.
 
 **Layout:** `app/src` - `main.rs` (windows, tray, timers), `draw.rs` (Direct2D), `system.rs`
 (volume, stats, media, full screen), `island.rs`, `widgets.rs`, `wallpaper.rs`, `config.rs`,

@@ -2,6 +2,7 @@
 use crate::audio;
 use crate::clock::{Clock, Event, Kind};
 use crate::draw::*;
+use crate::library::View;
 use crate::mixer::Notice;
 use crate::pages::{self, Extras, Look, Page, TABS};
 use crate::system::{self, Media, Stats};
@@ -44,6 +45,11 @@ pub enum Hit {
     Units,
     Town,
     Lyric(usize),
+    LibraryView(View),
+    Search,
+    Found(usize),
+    Request,
+    Connect,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -218,7 +224,7 @@ impl Island {
         }
         let footer = TOP + self.target(media).1 - 33.0;
         let mut v: Vec<(Hit, Rect)> =
-            (0..TABS.len()).map(|i| (Hit::Tab(TABS[i].0), Rect::new(LEFT + 105.0 + i as f32 * 27.0, footer, 27.0, 26.0))).collect();
+            (0..TABS.len()).map(|i| (Hit::Tab(TABS[i].0), Rect::new(LEFT + 105.0 + i as f32 * 23.5, footer, 23.5, 26.0))).collect();
         if self.page != Page::Home {
             v.extend(pages::buttons(self.page, self.scroll, extras, &self.clock));
             return v;
@@ -260,8 +266,8 @@ impl Island {
         let lit = media.has_song() && matches!(mode, Mode::Open | Mode::Playing);
         if lit {
             if let Some(blur) = &media.blur {
-                // Gently breathes while the music plays.
-                let pulse = if media.playing { 0.05 * (seconds * 1.6).sin() } else { 0.0 };
+                // Gently breathes while the music plays. Not when closed, where only the bars are redrawn.
+                let pulse = if media.playing && mode == Mode::Open { 0.05 * (seconds * 1.6).sin() } else { 0.0 };
                 p.wash(blur, body, radius, 0.72 + pulse);
                 p.gradient(body, radius, rgba(0x000000, 0.22), rgba(0x000000, 0.68));
             }
@@ -302,7 +308,9 @@ impl Island {
             Mode::Playing => {
                 p.art(media.art.as_ref(), Rect::new(body.x + 8.0, middle - 12.0, 24.0, 24.0), 12.0);
                 let mut end = body.x + body.w - 34.0;
-                p.equalizer(end, middle, 20.0, audio::levels(), accent);
+                if self.bars(media).is_none() {
+                    p.equalizer(end, middle, 20.0, audio::levels(), accent);
+                }
                 if let Some((left, going)) = self.clock.pill(Instant::now()) {
                     end -= 46.0;
                     p.text(&clock_time(left), Rect::new(end, body.y, 40.0, body.h), 11.5, true, if going { rgba(ORANGE, 1.0) } else { grey }, Align::Right, TEXT, false);
@@ -337,8 +345,17 @@ impl Island {
             Page::Timer => "Space to start",
             Page::Home | Page::Lyrics if media.playing => "Space to pause",
             Page::Home | Page::Lyrics if media.has_song() => "Space to play",
+            Page::Library if extras.library.view != View::Requests => "Tab for more",
+            Page::Library if extras.library.settled() && !extras.library.found.is_empty() => "Enter to request",
+            Page::Library => "Enter to search",
             _ => "Arrows to move",
         }
+    }
+
+    /// Where the moving bars are, if they are all that moves. `draw` then leaves them to Surface::bars.
+    pub fn bars(&self, media: &Media) -> Option<Rect> {
+        let body = self.body();
+        (self.mode(media) == Mode::Playing && self.settled(media)).then(|| Rect::new(body.x + body.w - 36.0, body.y + body.h / 2.0 - 12.0, 24.0, 24.0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -388,11 +405,11 @@ impl Island {
                 Hit::Tab(page) => {
                     let (on, icon) = (self.page == page || (page == Page::Home && self.page == Page::Lyrics), TABS.iter().find(|t| t.0 == page).map_or("", |t| t.1));
                     if on || hovered {
-                        p.round(Rect::new(r.x, r.y + 1.0, 27.0, 24.0), 9.0, rgba(0xffffff, if on { 0.2 } else { 0.1 }));
+                        p.round(Rect::new(r.x, r.y + 1.0, r.w, 24.0), 8.0, rgba(0xffffff, if on { 0.2 } else { 0.1 }));
                     }
                     // A dot on the timer tab while something is running.
                     if page == Page::Timer && self.clock.pill(Instant::now()).is_some() {
-                        p.circle(r.x + 22.0, r.y + 6.0, 2.5, rgba(ORANGE, 1.0));
+                        p.circle(r.x + 19.5, r.y + 6.0, 2.5, rgba(ORANGE, 1.0));
                     }
                     p.text(icon, r, 13.0, false, if on { white } else { soft }, Align::Center, ICONS, false);
                 }
@@ -434,5 +451,80 @@ impl Island {
         p.text(&left, Rect::new(LEFT + 22.0, footer, 102.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
         let right = if self.keys { self.hint(media, extras).to_string() } else { format!("CPU {}%  ·  RAM {}%", stats.cpu, stats.memory) };
         p.text(&right, Rect::new(LEFT + 272.0, footer, 110.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    fn playing(f: &Factories) -> (Island, Media) {
+        let mut media = Media::new(|| {});
+        (media.title, media.playing) = ("A song".into(), true);
+        let colors: Vec<u8> = (0..25u32).flat_map(|i| [(i * 9) as u8, (200 - i * 5) as u8, (i * 4) as u8, 255]).collect();
+        media.blur = unsafe { f.wic.CreateBitmapFromMemory(5, 5, &GUID_WICPixelFormat32bppPBGRA, 20, &colors) }.ok().and_then(|b| b.cast().ok());
+        let mut island = Island::new();
+        island.settle(&media);
+        (island, media)
+    }
+
+    /// The bars drawn by hand must look like the ones Direct2D draws while the island changes size.
+    #[test]
+    fn bars_look_the_same_either_way() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let f = Factories::new().unwrap();
+        let (island, media) = playing(&f);
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let px = |v: f32| (v * scale).round() as i32;
+            let surface = Surface::new(&f, px(WIDTH), px(HEIGHT), scale).unwrap();
+            let body = |p: &Painter| island.draw(p, &media, &Extras::default(), &Stats::default(), &SYSTEMTIME::default(), 1.0);
+            surface.paint(&f, body);
+            let empty = surface.pixels();
+            let behind = surface.behind(island.bars(&media).unwrap());
+            for levels in [[0.0; 4], [1.0, 0.3, 0.77, 0.5]] {
+                surface.bars(&behind, levels, media.accent());
+                let by_hand = surface.pixels();
+                assert!(by_hand != empty);
+                surface.paint(&f, |p| {
+                    body(p);
+                    let b = island.body();
+                    p.equalizer(b.x + b.w - 34.0, b.y + b.h / 2.0, 20.0, levels, rgba(media.accent(), 1.0));
+                });
+                let direct = surface.pixels();
+                let off: Vec<i32> = by_hand.iter().zip(&direct).map(|(a, b)| (0..4).map(|c| ((a >> (8 * c) & 255) as i32 - (b >> (8 * c) & 255) as i32).abs()).max().unwrap()).collect();
+                // Only the soft edges may differ, and only a little.
+                let worst = off.iter().max().unwrap();
+                let total: i32 = off.iter().sum();
+                println!("scale {scale}: worst {worst}, total {total}");
+                assert!(*worst < 80 && total < (900.0 * scale * scale) as i32 * 4, "scale {scale}: worst {worst}, total {total}");
+            }
+        }
+    }
+
+    /// cargo test --release -- --ignored --nocapture bars_cost
+    #[test]
+    #[ignore]
+    fn bars_cost() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let f = Factories::new().unwrap();
+        let (island, media) = playing(&f);
+        let full = Surface::new(&f, WIDTH as i32, HEIGHT as i32, 1.0).unwrap();
+        full.paint(&f, |p| island.draw(p, &media, &Extras::default(), &Stats::default(), &SYSTEMTIME::default(), 1.0));
+        let behind = full.behind(island.bars(&media).unwrap());
+        let time = |draw: &dyn Fn()| {
+            let began = Instant::now();
+            (0..600).for_each(|_| draw());
+            began.elapsed().as_secs_f64() * 1000.0 / 600.0
+        };
+        let a = time(&|| full.paint(&f, |p| island.draw(p, &media, &Extras::default(), &Stats::default(), &SYSTEMTIME::default(), 1.0)));
+        let b = time(&|| full.bars(&behind, [0.5; 4], media.accent()));
+        println!("whole island {a:.3} ms, only the bars {b:.3} ms");
     }
 }

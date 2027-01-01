@@ -2,6 +2,7 @@
 use crate::config::Config;
 use crate::draw::*;
 use crate::keys::{self, Key};
+use crate::library::{self, Library, Link};
 use crate::{with_app, App, WM_MOUSE_LEFT};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -13,7 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const MARGIN: f32 = 14.0;
 pub const W: f32 = 640.0;
 pub const H: f32 = 440.0;
-const SECTIONS: [(&str, &str); 5] = [("General", "\u{E713}"), ("Wallpaper", "\u{E771}"), ("Widgets", "\u{ECAA}"), ("Shortcuts", "\u{E765}"), ("Online", "\u{E774}")];
+pub const MEDIA: usize = 5;
+pub const SECTIONS: [(&str, &str); 6] = [("General", "\u{E713}"), ("Wallpaper", "\u{E771}"), ("Widgets", "\u{ECAA}"), ("Shortcuts", "\u{E765}"), ("Online", "\u{E774}"), ("Movies and TV", "\u{E8B2}")];
 const X: f32 = 192.0;
 const INNER: f32 = W - X - 20.0;
 const ROW: f32 = 50.0;
@@ -38,6 +40,10 @@ pub mod id {
     pub const UNITS: usize = 307;
     pub const SHORTCUTS: usize = 308;
     pub const SETTINGS: usize = 310;
+    pub const SERVER: usize = 320;
+    pub const QUALITY: usize = 322;
+    pub const EPISODES: usize = 324;
+    pub const READY: usize = 325;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -82,6 +88,7 @@ pub struct Facts<'a> {
     /// Windows accepted the shortcut.
     pub keys_ok: [bool; 2],
     pub accent: u32,
+    pub library: &'a Library,
 }
 
 pub struct Window {
@@ -135,6 +142,20 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
                 let text = if waiting { "Press keys...".into() } else { c.keys[i].map_or("None".into(), |k| k.name()) };
                 add(Hit::Key(i), label, note, Kind::Button(text));
             }
+        }
+        MEDIA => {
+            let l = facts.library;
+            for (i, kind) in ["Movie quality", "Show quality"].into_iter().enumerate() {
+                let (server, connected) = (&l.servers[i], matches!(l.links[i], Link::Fine(_)));
+                add(Hit::Command(id::SERVER + i), library::NAMES[i], &l.status(i), button(if server.used() { "Change..." } else { "Connect..." }));
+                let folder = match &l.links[i] {
+                    Link::Fine(c) => c.folder(&server.folder).map(|f| format!("Saved to {f}")).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                add(Hit::Command(id::QUALITY + i), kind, &folder, button(&if connected { l.quality_name(i) } else { "Not connected".into() }));
+            }
+            add(Hit::Command(id::EPISODES), "Episodes to get", "When you request a show", button(library::EPISODES[l.episodes].1));
+            add(Hit::Command(id::READY), "Say when a download is ready", "Checks once a minute, never during games", switch(c.ready));
         }
         _ => {
             add(Hit::Command(id::LYRICS), "Lyrics", "Sends the song's name to lrclib.net when you open them", switch(c.lyrics));
@@ -233,7 +254,7 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                         if waiting {
                             p.outline(b, 14.0, accent);
                         }
-                        p.text(&text, b, 12.5, true, white, Align::Center, TEXT, false);
+                        p.text(&text, Rect::new(b.x + 8.0, b.y, b.w - 16.0, b.h), 12.5, true, white, Align::Center, TEXT, false);
                     }
                     Kind::Tile(..) => {}
                 }
@@ -326,9 +347,15 @@ pub fn open() {
     }
 }
 
+/// Opens the window on one of its sections.
+pub fn open_at(section: usize) {
+    open();
+    with_app(|a| a.settings_view(|v| v.section = section));
+}
+
 impl App {
     fn facts(&self) -> Facts<'_> {
-        Facts { config: &self.config, startup: crate::starts_with_windows(), keys_ok: self.keys_ok, accent: self.media.accent() }
+        Facts { config: &self.config, startup: crate::starts_with_windows(), keys_ok: self.keys_ok, accent: self.media.accent(), library: &self.extras.library }
     }
 
     pub fn paint_settings(&self) {
@@ -495,7 +522,7 @@ mod tests {
     #[test]
     fn controls_fit_and_do_not_overlap() {
         let config = Config::load(1920, 1.0);
-        let facts = Facts { config: &config, startup: false, keys_ok: [true, false], accent: 0xffffff };
+        let facts = Facts { config: &config, startup: false, keys_ok: [true, false], accent: 0xffffff, library: &Library::sample() };
         let mut seen = Vec::new();
         for section in 0..SECTIONS.len() {
             let all = items(&View { section, ..Default::default() }, &facts);
@@ -513,7 +540,7 @@ mod tests {
             }
         }
         // Everything the old tray menu could do is still reachable.
-        for id in [100, 101, 102, 103, 104, 110, 111, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308] {
+        for id in [100, 101, 102, 103, 104, 110, 111, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
             assert!(seen.contains(&id), "{id} is missing");
         }
     }

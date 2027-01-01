@@ -1,5 +1,6 @@
 ﻿//! Settings and notes, stored as plain text in %APPDATA%\Notch.
 use crate::keys::{self, Key};
+use crate::library::{self, Server};
 use std::{fs, path::PathBuf};
 
 pub const WIDGETS: usize = 4;
@@ -24,6 +25,12 @@ pub struct Config {
     pub shortcuts: bool,
     /// Opens the island, opens the clipboard history.
     pub keys: [Option<Key>; 2],
+    /// Radarr and Sonarr. Their keys are encrypted.
+    pub servers: [Server; 2],
+    /// Which episodes of a requested show to get, in Sonarr's words.
+    pub episodes: String,
+    /// Say when a download is ready.
+    pub ready: bool,
 }
 
 pub fn folder() -> PathBuf {
@@ -57,6 +64,9 @@ impl Config {
             town: String::new(),
             shortcuts: true,
             keys: keys::DEFAULTS,
+            servers: Default::default(),
+            episodes: "all".into(),
+            ready: true,
         };
         let text = fs::read_to_string(folder().join("config.ini")).unwrap_or_default();
         for line in text.lines() {
@@ -75,7 +85,19 @@ impl Config {
                 "shortcuts" => c.shortcuts = value == "1",
                 "key_island" => c.keys[keys::ISLAND] = Key::load(value),
                 "key_clipboard" => c.keys[keys::CLIPBOARD] = Key::load(value),
+                "episodes" => c.episodes = value.to_string(),
+                "ready" => c.ready = value == "1",
                 _ => {
+                    for (i, name) in library::NAMES.iter().enumerate() {
+                        let server = &mut c.servers[i];
+                        match key.strip_prefix(&name.to_lowercase()) {
+                            Some("") => server.address = value.to_string(),
+                            Some("_key") => server.sealed = value.to_string(),
+                            Some("_quality") => server.quality = value.parse().unwrap_or(0),
+                            Some("_folder") => server.folder = value.to_string(),
+                            _ => {}
+                        }
+                    }
                     for i in 0..WIDGETS {
                         if key == format!("on{i}") {
                             c.widget_on[i] = value == "1";
@@ -100,6 +122,11 @@ impl Config {
             self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8, self.clipboard as u8, self.alerts as u8, self.lyrics as u8, self.fahrenheit as u8, self.town
         );
         out += &format!("shortcuts={}\nkey_island={}\nkey_clipboard={}\n", self.shortcuts as u8, Key::save(self.keys[keys::ISLAND]), Key::save(self.keys[keys::CLIPBOARD]));
+        out += &format!("episodes={}\nready={}\n", self.episodes, self.ready as u8);
+        for (name, s) in library::NAMES.iter().zip(&self.servers).filter(|(_, s)| s.used()) {
+            let name = name.to_lowercase();
+            out += &format!("{name}={}\n{name}_key={}\n{name}_quality={}\n{name}_folder={}\n", s.address, s.sealed, s.quality, s.folder);
+        }
         for i in 0..WIDGETS {
             out += &format!("on{i}={}\n", self.widget_on[i] as u8);
             out += &format!("pos{i}={},{}\n", self.widget_pos[i].0, self.widget_pos[i].1);

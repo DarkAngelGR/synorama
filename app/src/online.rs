@@ -1,4 +1,4 @@
-//! The only part of Notch that goes online. Two things are ever sent: the rough position of the
+//! Weather and lyrics. Two things are ever sent: the rough position of the
 //! town typed in for the weather, and the title, artist and length of a song while its lyrics
 //! page is open. No account, no identifier, nothing about this PC.
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Data::Json::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Networking::WinHttp::*;
+use crate::web::{self, encode, Url};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -253,59 +253,13 @@ pub fn describe(code: u32, daylight: bool) -> (&'static str, &'static str) {
 
 // ---------- fetching ----------
 
-struct Handle(*mut core::ffi::c_void);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = WinHttpCloseHandle(self.0);
-        }
-    }
-}
-
-fn opened(h: *mut core::ffi::c_void) -> Result<Handle> {
-    if h.is_null() { Err(Error::from_win32()) } else { Ok(Handle(h)) }
-}
-
-fn encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
 /// One encrypted request. Nothing is returned for "not found".
-fn get(host: PCWSTR, path: &str) -> Result<Option<String>> {
-    unsafe {
-        let session = opened(WinHttpOpen(w!("Notch/1.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
-        WinHttpSetTimeouts(session.0, 8000, 8000, 8000, 15000)?;
-        let server = opened(WinHttpConnect(session.0, host, 443, 0))?;
-        let request = opened(WinHttpOpenRequest(server.0, w!("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-        let (mut status, mut size) = (0u32, 4u32);
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut status as *mut u32).cast()),
-            &mut size,
-            std::ptr::null_mut(),
-        )?;
-        match status {
-            200 => {}
-            404 => return Ok(None),
-            _ => return Err(E_FAIL.into()),
-        }
-        let (mut all, mut part) = (Vec::new(), vec![0u8; 16384]);
-        loop {
-            let mut n = 0;
-            WinHttpReadData(request.0, part.as_mut_ptr().cast(), part.len() as u32, &mut n)?;
-            if n == 0 {
-                break;
-            }
-            all.extend_from_slice(&part[..n as usize]);
-            if all.len() > 3_000_000 {
-                return Err(E_FAIL.into());
-            }
-        }
-        Ok(Some(String::from_utf8_lossy(&all).into_owned()))
+fn get(host: &str, path: &str) -> Result<Option<String>> {
+    let url = Url { secure: true, host: host.into(), port: 443, path: String::new() };
+    match web::send(w!("GET"), &url, path, "", None, 15, 3_000_000)? {
+        (200, bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        (404, _) => Ok(None),
+        _ => Err(E_FAIL.into()),
     }
 }
 
@@ -326,7 +280,7 @@ fn objects(a: &JsonArray) -> Vec<JsonObject> {
 fn find_town(typed: &str) -> Result<Option<Town>> {
     let (name, place) = typed.split_once(',').map_or((typed, String::new()), |(a, b)| (a, b.trim().to_lowercase()));
     let path = format!("/v1/search?count=20&language=en&name={}", encode(name.trim()));
-    let Some(text) = get(w!("geocoding-api.open-meteo.com"), &path)? else { return Ok(None) };
+    let Some(text) = get("geocoding-api.open-meteo.com", &path)? else { return Ok(None) };
     Ok(pick_town(&JsonObject::Parse(&HSTRING::from(text))?, &place))
 }
 
@@ -352,7 +306,7 @@ fn forecast(town: &Town) -> Result<Weather> {
          &daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=6",
         town.latitude, town.longitude
     );
-    let text = get(w!("api.open-meteo.com"), &path)?.ok_or_else(|| Error::from(E_FAIL))?;
+    let text = get("api.open-meteo.com", &path)?.ok_or_else(|| Error::from(E_FAIL))?;
     read_forecast(&text)
 }
 
@@ -420,7 +374,7 @@ fn tidy(title: &str, artist: &str) -> (String, String) {
 }
 
 fn find_lyrics(title: &str, artist: &str, length: f64) -> Result<Lyrics> {
-    const HOST: PCWSTR = w!("lrclib.net");
+    const HOST: &str = "lrclib.net";
     let (title, artist) = tidy(title, artist);
     let names = format!("track_name={}&artist_name={}", encode(&title), encode(&artist));
     if length > 0.0 {

@@ -5,6 +5,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::*;
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Foundation::*;
@@ -110,6 +111,10 @@ enum Command {
     Toggle,
     Next,
     Seek(f64),
+    /// Windows says something about the song changed.
+    Look,
+    /// Another player took over.
+    Switched,
 }
 
 #[derive(Default, Clone)]
@@ -142,10 +147,11 @@ pub struct Media {
 }
 
 impl Media {
-    pub fn new() -> Media {
+    /// `tell` is called from another thread whenever there is something new to pick up.
+    pub fn new(tell: impl Fn() + Send + 'static) -> Media {
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let (commands, inbox) = channel::<Command>();
-        let output = shared.clone();
+        let (output, news) = (shared.clone(), commands.clone());
         std::thread::spawn(move || {
             unsafe {
                 if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -153,20 +159,35 @@ impl Media {
                 }
             }
             let Ok(wic) = (unsafe { CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }) else { return };
-            let mut reader = Reader { wic, manager: None, art_for: String::new(), state: Snapshot::default() };
+            let mut reader = Reader { wic, manager: None, art_for: String::new(), state: Snapshot::default(), news, watched: None, tries: 0 };
             loop {
-                match inbox.recv_timeout(Duration::from_millis(900)) {
-                    Ok(command) => {
-                        reader.run(command);
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
+                // Windows announces changes. The slow look is only in case one is missed,
+                // and the quick one for cover art that arrives a little after the title.
+                let wait = if reader.art_is_late() { 1 } else { 10 };
+                let mut next = match inbox.recv_timeout(Duration::from_secs(wait)) {
+                    Ok(command) => Some(command),
                     Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Timeout) => None,
+                };
+                // Changes come in bursts; one look covers them all.
+                let mut pause = if next.is_some() { 40 } else { 0 };
+                while let Some(command) = next {
+                    match command {
+                        Command::Look => {}
+                        Command::Switched => reader.unwatch(),
+                        command => {
+                            reader.run(command);
+                            pause = 200;
+                        }
+                    }
+                    next = inbox.try_recv().ok();
                 }
+                std::thread::sleep(Duration::from_millis(pause));
                 reader.read();
                 if let Ok(mut out) = output.lock() {
                     *out = reader.state.clone();
                 }
+                tell();
             }
         });
         Media {
@@ -250,14 +271,54 @@ struct Reader {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
     art_for: String,
     state: Snapshot,
+    news: Sender<Command>,
+    /// The player being listened to, and the numbers needed to stop.
+    watched: Option<(GlobalSystemMediaTransportControlsSession, [i64; 3])>,
+    /// Looks for the art of this song so far.
+    tries: u32,
 }
 
 impl Reader {
     fn session(&mut self) -> Result<GlobalSystemMediaTransportControlsSession> {
         if self.manager.is_none() {
-            self.manager = Some(GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?);
+            let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
+            let news = self.news.clone();
+            manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = news.send(Command::Switched);
+                Ok(())
+            }))?;
+            self.manager = Some(manager);
         }
-        self.manager.as_ref().ok_or_else(Error::empty)?.GetCurrentSession()
+        let session = self.manager.as_ref().ok_or_else(Error::empty)?.GetCurrentSession()?;
+        if self.watched.is_none() {
+            let (a, b, c) = (self.news.clone(), self.news.clone(), self.news.clone());
+            let tokens = [
+                session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = a.send(Command::Look);
+                    Ok(())
+                }))?,
+                session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = b.send(Command::Look);
+                    Ok(())
+                }))?,
+                session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = c.send(Command::Look);
+                    Ok(())
+                }))?,
+            ];
+            self.watched = Some((session.clone(), tokens));
+        }
+        Ok(session)
+    }
+
+    fn unwatch(&mut self) {
+        if let Some((s, [a, b, c])) = self.watched.take() {
+            let _ = (s.RemoveMediaPropertiesChanged(a), s.RemovePlaybackInfoChanged(b), s.RemoveTimelinePropertiesChanged(c));
+        }
+    }
+
+    fn art_is_late(&self) -> bool {
+        !self.state.title.is_empty() && self.tries > 0 && self.tries < 8
     }
 
     fn run(&mut self, command: Command) {
@@ -267,6 +328,7 @@ impl Reader {
             Command::Toggle => s.TryTogglePlayPauseAsync().map(drop),
             Command::Next => s.TrySkipNextAsync().map(drop),
             Command::Seek(seconds) => s.TryChangePlaybackPositionAsync((seconds * 10_000_000.0) as i64).map(drop),
+            Command::Look | Command::Switched => Ok(()),
         };
     }
 
@@ -276,14 +338,18 @@ impl Reader {
             let (version, art_version) = (self.state.version, self.state.art_version + u64::from(self.state.art.is_some()));
             self.state = Snapshot { version, art_version, ..Default::default() };
             self.art_for.clear();
+            self.tries = 0;
         }
     }
 
     fn try_read(&mut self) -> Result<()> {
         let session = self.session()?;
         let p = session.TryGetMediaPropertiesAsync()?.get()?;
-        self.state.title = p.Title()?.to_string();
-        self.state.artist = p.Artist()?.to_string();
+        let (title, artist) = (p.Title()?.to_string(), p.Artist()?.to_string());
+        if (&title, &artist) != (&self.state.title, &self.state.artist) {
+            self.tries = 0;
+        }
+        (self.state.title, self.state.artist) = (title, artist);
         self.state.playing = session.GetPlaybackInfo()?.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
         self.timeline(&session);
         let key = format!("{}|{}", self.state.title, self.state.artist);
@@ -291,6 +357,7 @@ impl Reader {
             // Art can arrive a moment after the title, so only remember success.
             let decoded = p.Thumbnail().and_then(|t| decode(&self.wic, &t.OpenReadAsync()?.get()?)).ok();
             let had = self.state.art.is_some();
+            self.tries += 1;
             match decoded {
                 Some((art, blur)) => {
                     self.state.accent = accent_of(&art);
@@ -298,6 +365,7 @@ impl Reader {
                     self.state.blur = Some(Arc::new(blur));
                     self.state.art_version += 1;
                     self.art_for = key;
+                    self.tries = 0;
                 }
                 None if had => {
                     (self.state.art, self.state.blur, self.state.accent) = (None, None, None);

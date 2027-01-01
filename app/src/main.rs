@@ -1,14 +1,17 @@
 //! Notch: island, desktop widgets and live wallpaper. No admin, no injection.
-//! Only online.rs uses the network, for the weather and lyrics.
+//! The network is used only by online.rs (weather, lyrics) and library.rs (your own servers).
 #![windows_subsystem = "windows"]
 
 mod audio;
 mod clip;
 mod clock;
 mod config;
+mod connect;
 mod draw;
 mod island;
 mod keys;
+mod library;
+mod library_page;
 mod mixer;
 mod notes;
 mod online;
@@ -20,6 +23,7 @@ mod shelf;
 mod shrink;
 mod system;
 mod town;
+mod web;
 mod wallpaper;
 mod widgets;
 
@@ -56,6 +60,8 @@ const WM_ONLINE: u32 = WM_APP + 4;
 const WM_SHRUNK: u32 = WM_APP + 5;
 /// Notch was started a second time: show the settings.
 const WM_AGAIN: u32 = WM_APP + 6;
+const WM_LIBRARY: u32 = WM_APP + 7;
+const WM_SONG: u32 = WM_APP + 8;
 const WM_MOUSE_LEFT: u32 = 0x02A3; // WM_MOUSELEAVE
 
 const TICK: usize = 1; // 500 ms: refresh information
@@ -97,6 +103,9 @@ enum After {
     Paste(String),
     DragOut(Vec<std::path::PathBuf>),
     AskTown,
+    /// Let the user type into the island.
+    Keyboard,
+    Servers,
 }
 
 /// The island was opened with a shortcut.
@@ -126,6 +135,9 @@ struct App {
     island: Island,
     island_hwnd: HWND,
     island_surface: Surface,
+    /// What is behind the moving bars.
+    behind: Option<draw::Behind>,
+    bars_shown: [u8; audio::BANDS],
     widgets: Vec<Widget>,
     wallpaper: Option<Wallpaper>,
     main: HWND,
@@ -184,7 +196,31 @@ impl App {
         self.extras.online.at = self.media.position();
         let (island, media, extras, stats) = (&self.island, &self.media, &self.extras, &self.stats);
         self.island_surface.paint(&self.f, |p| island.draw(p, media, extras, stats, &time, seconds));
+        self.behind = self.island.bars(&self.media).map(|area| self.island_surface.behind(area));
+        self.draw_bars(audio::levels());
         self.island_surface.present(self.island_hwnd);
+    }
+
+    /// Heights go in steps too small to see. False if nothing changed.
+    fn draw_bars(&mut self, levels: [f32; audio::BANDS]) -> bool {
+        let steps = levels.map(|l| (l.clamp(0.0, 1.0) * 40.0).round() as u8);
+        let Some(behind) = &self.behind else { return false };
+        self.island_surface.bars(behind, steps.map(|s| s as f32 / 40.0), self.media.accent());
+        std::mem::replace(&mut self.bars_shown, steps) != steps
+    }
+
+    /// Moves what moves on the island, 30 times a second. Closed, that is only the music bars.
+    fn dance(&mut self) {
+        let area = self.island.bars(&self.media);
+        if area.is_some() && area == self.behind.as_ref().map(|b| b.area) {
+            if self.draw_bars(audio::levels()) {
+                if let Some(behind) = &self.behind {
+                    self.island_surface.present_part(self.island_hwnd, behind);
+                }
+            }
+        } else if area.is_some() || self.island.open {
+            self.paint_island();
+        }
     }
 
     fn paint_widgets(&mut self) {
@@ -264,6 +300,8 @@ impl App {
         if full != self.full {
             self.full = full;
             unsafe {
+                // During a game all there is to do is notice when it ends.
+                SetTimer(Some(self.main), TICK, if full { 2000 } else { 500 }, None);
                 if full {
                     SetTimer(Some(self.main), REST, 10_000, None);
                 } else {
@@ -323,14 +361,7 @@ impl App {
             }
             return false;
         }
-        let mut mouse = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut mouse);
-        }
-        let front = unsafe { GetForegroundWindow() };
-        let from = self.back.take().map_or(front, |b| if front == self.island_hwnd { b.to } else { front });
-        self.keyboard = Some(Keyboard { from, mouse });
-        self.island.keys = true;
+        self.take_keyboard();
         self.open_island();
         if clipboard {
             self.show_page(Page::Clipboard);
@@ -338,6 +369,18 @@ impl App {
         self.animate();
         self.paint_island();
         true
+    }
+
+    /// Keys go to the island from now on, once it has been brought forward.
+    fn take_keyboard(&mut self) {
+        let mut mouse = POINT::default();
+        let front = unsafe {
+            let _ = GetCursorPos(&mut mouse);
+            GetForegroundWindow()
+        };
+        let from = self.back.take().map_or(front, |b| if front == self.island_hwnd { b.to } else { front });
+        self.keyboard = Some(Keyboard { from, mouse });
+        self.island.keys = true;
     }
 
     /// Closes the island and returns to the window the user was in.
@@ -356,10 +399,29 @@ impl App {
         let now = std::time::Instant::now();
         let clips = self.extras.clips.items.len();
         let step = |at: usize, up: bool, last: usize| if up { at.saturating_sub(1) } else { (at + 1).min(last) };
+        let used = self.extras.library.used();
         match (key, self.island.page) {
             (VK_ESCAPE, _) => {
                 self.go_back(false);
                 return After::Nothing;
+            }
+            // Tab goes through the three lists first, then on to the next page.
+            (VK_TAB, Page::Library) if used && self.next_list(keys::held() & 4 != 0) => {}
+            (VK_LEFT | VK_RIGHT, Page::Library) if self.extras.library.view == library::View::Requests && !self.extras.library.found.is_empty() => {
+                let l = &mut self.extras.library;
+                l.picked = step(l.picked, key == VK_LEFT, l.found.len() - 1);
+                self.island.scroll = pages::reveal(self.island.scroll, l.picked);
+            }
+            (VK_UP | VK_DOWN, Page::Library) if self.extras.library.view == library::View::Requests => return After::Nothing,
+            (VK_RETURN, Page::Library) if !used => return After::Servers,
+            (VK_RETURN, Page::Library) if self.extras.library.view == library::View::Requests => {
+                let l = &mut self.extras.library;
+                if l.settled() {
+                    l.request();
+                } else {
+                    l.find();
+                    self.island.scroll = 0;
+                }
             }
             (VK_LEFT | VK_RIGHT | VK_TAB, page) => {
                 let back = key == VK_LEFT || (key == VK_TAB && keys::held() & 4 != 0);
@@ -392,6 +454,28 @@ impl App {
         After::Nothing
     }
 
+    /// Moves to the next list on the Media page. False at the end.
+    fn next_list(&mut self, back: bool) -> bool {
+        let at = library::VIEWS.iter().position(|v| v.0 == self.extras.library.view).unwrap_or(0);
+        let next = if back { at.checked_sub(1) } else { Some(at + 1) };
+        let Some((view, _)) = next.and_then(|i| library::VIEWS.get(i)) else { return false };
+        self.show_library(*view);
+        true
+    }
+
+    /// The Media page is ready for typing.
+    fn typing(&self) -> bool {
+        self.keyboard.is_some() && self.island.page == Page::Library && self.extras.library.used()
+    }
+
+    fn typed(&mut self, text: &str) {
+        if self.extras.library.view != library::View::Requests {
+            self.show_library(library::View::Requests);
+        }
+        self.extras.library.type_text(text);
+        self.paint_island();
+    }
+
     fn paste(&mut self, i: usize) -> After {
         self.extras.clips.items.get(i).map_or(After::Nothing, |text| After::Paste(text.clone()))
     }
@@ -415,6 +499,7 @@ impl App {
                 self.extras.mixer.refresh();
             }
             self.extras.online.keep_fresh();
+            self.refresh_library();
             self.show_outside();
             self.paint_settings();
             if self.island.open && self.island.page == Page::Lyrics {
@@ -674,8 +759,22 @@ impl App {
         self.paint_island();
     }
 
+    fn refresh_library(&mut self) {
+        let showing = self.island.open && self.island.page == Page::Library;
+        self.extras.library.keep_fresh(showing, self.config.ready);
+    }
+
+    fn show_library(&mut self, view: library::View) {
+        self.extras.library.view = view;
+        self.island.scroll = if view == library::View::Requests { pages::reveal(0, self.extras.library.picked) } else { 0 };
+        self.refresh_library();
+    }
+
     fn show_page(&mut self, page: Page) {
         self.island.show_page(page);
+        if page == Page::Library {
+            self.show_library(self.extras.library.view);
+        }
         if page == Page::Sound {
             self.extras.mixer.refresh();
         }
@@ -761,6 +860,16 @@ impl App {
             Reset => self.island.clock.reset(),
             Units => self.switch_units(),
             Town => return After::AskTown,
+            LibraryView(view) => self.show_library(view),
+            Found(i) => self.extras.library.picked = i,
+            Request => self.extras.library.request(),
+            Connect => return After::Servers,
+            Search => {
+                if self.keyboard.is_none() {
+                    self.take_keyboard();
+                    return After::Keyboard;
+                }
+            }
             Lyric(i) => {
                 if let online::Lyrics::Timed(lines) = &self.extras.online.lyrics {
                     if let Some((start, _)) = lines.get(i).filter(|_| self.media.length > 0.0) {
@@ -869,6 +978,80 @@ pub fn town_typed(name: &str) {
     });
 }
 
+/// Called by the connect window. Returns what is wrong, or nothing if all is well.
+pub fn server_typed(which: usize, address: &str, key: &str) -> String {
+    let server = if address.is_empty() {
+        library::Server::default()
+    } else {
+        let Some(url) = web::Url::parse(address) else { return "That address does not look right. It should be like http://192.168.1.20:7878".into() };
+        let old = with_app(|a| a.config.servers[which].clone()).unwrap_or_default();
+        let sealed = match key {
+            "" if old.sealed.is_empty() => return "The API key is needed too.".into(),
+            "" => old.sealed.clone(),
+            key if !library::key_looks_right(key) => return "That does not look like an API key. It is a row of about 32 letters and digits.".into(),
+            key => match library::seal(key) {
+                Some(sealed) => sealed,
+                None => return "Windows could not store the key safely, so it was not saved.".into(),
+            },
+        };
+        // Another server numbers its quality settings differently.
+        let same = old.address == url.text();
+        library::Server { address: url.text(), sealed, quality: if same { old.quality } else { 0 }, folder: if same { old.folder } else { String::new() } }
+    };
+    with_app(|a| {
+        a.config.servers[which] = server.clone();
+        a.config.save();
+        a.extras.library.set_server(which, server);
+        a.refresh_library();
+        a.paint_island();
+        a.paint_settings();
+    });
+    String::new()
+}
+
+/// Shows a small menu at the mouse. Each group may have a heading. Returns the group and the entry.
+fn choose(owner: HWND, groups: &[(&str, Vec<(String, bool)>)]) -> Option<(usize, usize)> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (g, (heading, entries)) in groups.iter().enumerate() {
+            if !heading.is_empty() {
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(*heading));
+            }
+            for (i, (text, on)) in entries.iter().enumerate() {
+                let _ = AppendMenuW(menu, MF_STRING | if *on { MF_CHECKED } else { MF_UNCHECKED }, 1 + g * 1000 + i, &HSTRING::from(text.replace('&', "&&")));
+            }
+        }
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, None, owner, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        (id > 0).then(|| ((id - 1) / 1000, (id - 1) % 1000))
+    }
+}
+
+/// Chooses what quality requests use and where they are saved.
+fn choose_quality(owner: HWND, which: usize) {
+    let known = with_app(|a| match &a.extras.library.links[which] {
+        library::Link::Fine(c) => Some((c.clone(), a.config.servers[which].clone())),
+        _ => None,
+    });
+    let Some(Some((choices, server))) = known else { return };
+    let (quality, folder) = (choices.quality(server.quality).map(|q| q.0), choices.folder(&server.folder));
+    let qualities = choices.qualities.iter().take(900).map(|q| (q.1.clone(), Some(q.0) == quality)).collect();
+    let folders = choices.folders.iter().take(900).map(|f| (f.clone(), Some(f) == folder)).collect();
+    let Some((group, i)) = choose(owner, &[("Quality", qualities), ("Save to", folders)]) else { return };
+    with_app(|a| {
+        let server = &mut a.config.servers[which];
+        if group == 0 {
+            server.quality = choices.qualities[i].0;
+        } else {
+            server.folder = choices.folders[i].clone();
+        }
+        a.extras.library.servers[which] = server.clone();
+        a.config.save();
+    });
+}
+
 fn ask_town() {
     let now = with_app(|a| a.extras.online.town.as_ref().map(|t| t.name.clone())).flatten();
     town::open(&now.unwrap_or_default());
@@ -879,6 +1062,8 @@ fn finish(hwnd: HWND, after: After) {
     match after {
         After::Nothing => {}
         After::AskTown => ask_town(),
+        After::Keyboard => bring_island(),
+        After::Servers => settings::open_at(settings::MEDIA),
         After::Copy(text) => {
             if let Some(main) = with_app(|a| a.main) {
                 if !clip::write(main, &text) {
@@ -910,6 +1095,21 @@ fn finish(hwnd: HWND, after: After) {
                 }
             });
         }
+    }
+}
+
+/// Gives the island the keyboard.
+fn bring_island() {
+    let island = with_app(|a| a.island_hwnd).unwrap_or_default();
+    if !keys::bring_forward(island) {
+        // Still useful with the mouse, and it closes by itself.
+        with_app(|a| {
+            (a.keyboard, a.island.keys) = (None, false);
+            a.paint_island();
+            unsafe {
+                SetTimer(Some(a.main), CLOSE, 4000, None);
+            }
+        });
     }
 }
 
@@ -1044,6 +1244,35 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             finish(hwnd, after);
         }
+        // Holding Enter or Space down must not search and then request, or start and stop.
+        WM_KEYDOWN if lparam.0 & (1 << 30) != 0 && matches!(VIRTUAL_KEY(wparam.0 as u16), VK_RETURN | VK_SPACE) => {}
+        WM_CHAR => match wparam.0 as u32 {
+            _ if with_app(|a| a.typing()) != Some(true) => {}
+            // Backspace, and with Ctrl the whole text.
+            8 => {
+                with_app(|a| {
+                    a.extras.library.text.pop();
+                    a.paint_island();
+                });
+            }
+            0x7f => {
+                with_app(|a| {
+                    a.extras.library.text.clear();
+                    a.paint_island();
+                });
+            }
+            // Ctrl+V
+            0x16 => {
+                if let clip::Read::Text(text) = clip::read(hwnd) {
+                    with_app(|a| a.typed(&text));
+                }
+            }
+            c => {
+                if let Some(c) = char::from_u32(c).filter(|c| !c.is_control()) {
+                    with_app(|a| a.typed(c.encode_utf8(&mut [0; 4])));
+                }
+            }
+        },
         WM_KEYDOWN => {
             let after = with_app(|a| if a.keyboard.is_some() { a.key(VIRTUAL_KEY(wparam.0 as u16)) } else { After::Nothing });
             finish(hwnd, after.unwrap_or(After::Nothing));
@@ -1366,6 +1595,29 @@ fn command(owner: HWND, chosen: usize) {
         }
         id::TOWN => ask_town(),
         id::SETTINGS => settings::open(),
+        320 | 321 => {
+            let which = chosen - id::SERVER;
+            let server = with_app(|a| a.config.servers[which].clone()).unwrap_or_default();
+            connect::open(which, &server.address, !server.sealed.is_empty());
+        }
+        322 | 323 => choose_quality(owner, chosen - id::QUALITY),
+        id::EPISODES => {
+            let now = with_app(|a| a.extras.library.episodes).unwrap_or(0);
+            let entries = library::EPISODES.iter().enumerate().map(|(i, e)| (e.1.to_string(), i == now)).collect();
+            if let Some((_, i)) = choose(owner, &[("", entries)]) {
+                with_app(|a| {
+                    a.extras.library.episodes = i;
+                    a.config.episodes = library::EPISODES[i].0.into();
+                    a.config.save();
+                });
+            }
+        }
+        id::READY => {
+            with_app(|a| {
+                a.config.ready = !a.config.ready;
+                a.config.save();
+            });
+        }
         id::UNITS => {
             with_app(|a| a.switch_units());
         }
@@ -1428,6 +1680,31 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 a.paint_island();
             });
         }
+        WM_LIBRARY => {
+            with_app(|a| {
+                let ready = a.extras.library.collect(&a.f);
+                if let Some(text) = ready.filter(|_| a.config.ready && !a.quiet) {
+                    a.island.say(mixer::Notice { icon: "\u{E8B2}", text });
+                    a.animate();
+                }
+                a.island.scroll = a.island.scroll.min(pages::furthest(a.island.page, &a.extras));
+                if a.island.open && a.island.page == Page::Library {
+                    a.paint_island();
+                }
+                a.paint_settings();
+            });
+        }
+        WM_SONG => {
+            with_app(|a| {
+                a.media.refresh(&a.f);
+                if !a.quiet && !a.sleeping() {
+                    audio::listen(a.media.playing);
+                    a.sync_timers();
+                    a.animate();
+                    a.paint_island();
+                }
+            });
+        }
         WM_SHRUNK => {
             with_app(|a| {
                 if a.config.wallpaper == 4 && a.playing_copy.is_none() && !a.resting && (a.waiting_copy || wparam.0 == 1) {
@@ -1451,17 +1728,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_HOTKEY => {
             if with_app(|a| a.shortcut(wparam.0.saturating_sub(1))) == Some(true) {
-                let island = with_app(|a| a.island_hwnd).unwrap_or_default();
-                if !keys::bring_forward(island) {
-                    // Still useful with the mouse, and it closes by itself.
-                    with_app(|a| {
-                        (a.keyboard, a.island.keys) = (None, false);
-                        a.paint_island();
-                        unsafe {
-                            SetTimer(Some(a.main), CLOSE, 4000, None);
-                        }
-                    });
-                }
+                bring_island();
             }
         }
         WM_TIMER if wparam.0 == BACK => go_back_step(),
@@ -1508,7 +1775,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                     a.paint_island();
                 }
-                DANCE => a.paint_island(),
+                DANCE => a.dance(),
                 COPY => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), COPY);
@@ -1649,7 +1916,7 @@ fn create(class: PCWSTR, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i32) ->
 /// Saves a picture of the island and each widget, for checking without a screen capture.
 fn snapshot(folder: &std::path::Path) -> Result<()> {
     let f = Factories::new()?;
-    let mut media = Media::new();
+    let mut media = Media::new(|| {});
     std::thread::sleep(std::time::Duration::from_millis(2000));
     media.refresh(&f);
     let mut stats = Stats::default();
@@ -1673,6 +1940,9 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
         island.settle(&media);
         let s = Surface::new(&f, island::WIDTH as i32, island::HEIGHT as i32, 1.0)?;
         s.paint(&f, |p| island.draw(p, &media, extras, &stats, &time, 1.3));
+        if let Some(area) = island.bars(&media) {
+            s.bars(&s.behind(area), audio::levels(), media.accent());
+        }
         let _ = s.save_bmp(&folder.join(format!("{name}.bmp")));
         Ok(())
     };
@@ -1715,14 +1985,20 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     island.show_page(Page::Clipboard);
     (island.keys, island.picked) = (true, 2);
     shot("page-keyboard", &mut island, &extras)?;
+    shot("media-empty", { island.show_page(Page::Library); island.keys = false; &mut island }, &extras)?;
+    extras.library = library::Library::sample();
+    for (i, (view, _)) in library::VIEWS.into_iter().enumerate() {
+        extras.library.view = view;
+        shot(&format!("media{i}"), { island.keys = i == 1; &mut island }, &extras)?;
+    }
     island.keys = false;
     let mut config = Config::load(1920, 1.0);
     config.town = "Paris, France|0|0".into();
     let stills = settings::stills(&f, 1.0);
-    for section in 0..5 {
+    for section in 0..settings::SECTIONS.len() {
         let capturing = (section == 3).then_some(1);
         let view = settings::View { section, capturing, hover: Some(settings::Hit::Section(1)), stills: stills.clone(), ..Default::default() };
-        let facts = settings::Facts { config: &config, startup: true, keys_ok: [false, true], accent: 0x0a84ff };
+        let facts = settings::Facts { config: &config, startup: true, keys_ok: [false, true], accent: 0x0a84ff, library: &extras.library };
         let s = Surface::new(&f, (settings::W + 2.0 * settings::MARGIN) as i32, (settings::H + 2.0 * settings::MARGIN) as i32, 1.0)?;
         s.paint(&f, |p| settings::draw(p, &view, &facts));
         let _ = s.save_bmp(&folder.join(format!("settings{section}.bmp")));
@@ -1786,6 +2062,7 @@ fn run() -> Result<()> {
         register(w!("NotchWallpaper"), Some(wallpaper::procedure));
         notes::register();
         town::register();
+        connect::register();
         settings::register(icon(GetSystemMetrics(SM_CXICON)).unwrap_or_default());
 
         let scale = GetDpiForSystem() as f32 / 96.0;
@@ -1854,8 +2131,12 @@ fn run() -> Result<()> {
             _ => None,
         };
         let online = online::Online::start(main, WM_ONLINE, town, config.fahrenheit, config.lyrics);
-        let extras = Extras { online, clips_on: config.clipboard, shelf: shelf::Shelf::load(&f), mixer: mixer::Mixer::start(main, WM_MIXER), ..Default::default() };
-        let media = Media::new();
+        let library = library::Library::start(main, WM_LIBRARY, config.servers.clone(), &config.episodes);
+        let extras = Extras { online, library, clips_on: config.clipboard, shelf: shelf::Shelf::load(&f), mixer: mixer::Mixer::start(main, WM_MIXER), ..Default::default() };
+        let window = main.0 as isize;
+        let media = Media::new(move || {
+            let _ = PostMessageW(Some(HWND(window as _)), WM_SONG, WPARAM(0), LPARAM(0));
+        });
         let mut stats = Stats::default();
         stats.refresh();
         let mut app = App {
@@ -1868,6 +2149,8 @@ fn run() -> Result<()> {
             island: Island::new(),
             island_hwnd,
             island_surface,
+            behind: None,
+            bars_shown: [255; audio::BANDS],
             widgets: all,
             wallpaper: None,
             main,
@@ -1914,7 +2197,7 @@ fn run() -> Result<()> {
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            if !town::handles(&message) {
+            if !town::handles(&message) && !connect::handles(&message) {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

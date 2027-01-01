@@ -39,7 +39,7 @@ impl Factories {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -331,6 +331,16 @@ impl Painter<'_> {
     }
 }
 
+/// The picture behind the music bars.
+pub struct Behind {
+    pub area: Rect,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pixels: Vec<u32>,
+}
+
 /// Memory bitmap that is pushed to a layered window.
 pub struct Surface {
     dc: HDC,
@@ -409,6 +419,76 @@ impl Surface {
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let _ = UpdateLayeredWindow(hwnd, None, None, Some(&size), Some(self.dc), Some(&source), COLORREF(0), Some(&blend), ULW_ALPHA);
         }
+    }
+
+    /// The pixels, once Windows has finished drawing them. Not to be kept while painting.
+    #[allow(clippy::mut_from_ref)]
+    fn raw(&self) -> &mut [u32] {
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits.cast::<u32>(), (self.w * self.h) as usize)
+        }
+    }
+
+    /// Remembers the picture behind the music bars.
+    pub fn behind(&self, area: Rect) -> Behind {
+        let px = |v: f32| (v * self.props.dpiX / 96.0).round() as i32;
+        let (x, y) = (px(area.x).clamp(0, self.w), px(area.y).clamp(0, self.h));
+        let (w, h) = (px(area.w).min(self.w - x), px(area.h).min(self.h - y));
+        let all = self.raw();
+        let pixels = (y..y + h).flat_map(|row| &all[(row * self.w + x) as usize..][..w as usize]).copied().collect();
+        Behind { area, x, y, w, h, pixels }
+    }
+
+    /// Draws the music bars over what was behind them. Done by hand: for something this small,
+    /// starting up Direct2D takes far longer than the drawing.
+    pub fn bars(&self, b: &Behind, levels: [f32; 4], color: u32) {
+        let scale = self.props.dpiX / 96.0;
+        let all = self.raw();
+        for row in 0..b.h {
+            for col in 0..b.w {
+                let i = (row * b.w + col) as usize;
+                let (x, y) = ((b.x + col) as f32 + 0.5, (b.y + row) as f32 + 0.5);
+                // How much of this pixel a bar covers: bars are lines with round ends.
+                let cover = levels.iter().enumerate().fold(0.0f32, |most, (n, level)| {
+                    let half = (3.0 + 17.0 * level.clamp(0.0, 1.0)) / 2.0 * scale;
+                    let (cx, cy) = ((b.area.x + 2.0 + n as f32 * 5.0 + 1.5) * scale, (b.area.y + b.area.h / 2.0) * scale);
+                    let up = ((y - cy).abs() - (half - 1.5 * scale)).max(0.0);
+                    most.max((1.5 * scale - (x - cx).hypot(up) + 0.5).clamp(0.0, 1.0))
+                });
+                let under = b.pixels[i];
+                let mixed = (0..3).fold(0xff00_0000, |sum, c| {
+                    let (a, z) = ((under >> (8 * c) & 255) as f32, (color >> (8 * c) & 255) as f32);
+                    sum | ((a + (z - a) * cover + 0.5) as u32) << (8 * c)
+                });
+                all[((b.y + row) * self.w + b.x + col) as usize] = mixed;
+            }
+        }
+    }
+
+    /// Shows only the part with the bars.
+    pub fn present_part(&self, hwnd: HWND, b: &Behind) {
+        unsafe {
+            let (size, source) = (SIZE { cx: self.w, cy: self.h }, POINT::default());
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let dirty = RECT { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                psize: &size,
+                hdcSrc: self.dc,
+                pptSrc: &source,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &dirty,
+                ..Default::default()
+            };
+            let _ = UpdateLayeredWindowIndirect(hwnd, &info);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pixels(&self) -> Vec<u32> {
+        self.raw().to_vec()
     }
 
     /// Writes the picture as a BMP file (used by --snapshot).

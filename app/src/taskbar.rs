@@ -1,7 +1,13 @@
-//! Taskbar settings. Only Windows' own switches are used: nothing is loaded into Explorer.
+//! Taskbar settings. All but one are Windows' own switches. The see-through background needs a
+//! small helper inside Explorer (the clear folder), loaded only when that option is turned on.
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::OnceLock;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Memory::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,8 +39,8 @@ pub static SETTINGS: [Setting; 8] = [
     Setting { label: "Task view button", key: ADVANCED, name: "ShowTaskViewButton", options: &[], usual: 1 },
     Setting { label: "End task in menus", key: DEVELOPER, name: "TaskbarEndTask", options: &[], usual: 0 },
 ];
-/// How solid the taskbar stays, out of 255.
-pub const FADES: [(&str, u8); 4] = [("Off", 255), ("A little", 217), ("Half", 166), ("A lot", 110)];
+/// How solid the taskbar's background stays, out of 100.
+pub const FADES: [(&str, u32); 4] = [("Off", 100), ("A little", 60), ("Half", 30), ("Clear", 0)];
 
 fn read(key: PCWSTR, name: &str) -> Option<u32> {
     let (mut value, mut size) = (0u32, 4u32);
@@ -56,7 +62,7 @@ pub fn option_name(i: usize) -> &'static str {
 
 /// Moving the taskbar came with Windows 11 26H2.
 pub fn can_move() -> bool {
-    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static BUILD: OnceLock<u32> = OnceLock::new();
     *BUILD.get_or_init(|| {
         let (mut text, mut size) = ([0u16; 16], 32u32);
         let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
@@ -124,33 +130,103 @@ fn hide(on: bool) {
     unsafe { SHAppBarMessage(ABM_SETSTATE, &mut data) };
 }
 
-/// Makes the whole bar see-through, icons included. Called now and then, because Explorer may
-/// have made a new taskbar. Does nothing if it is already right.
-pub fn fade(level: usize) {
-    let solid = FADES[level.min(FADES.len() - 1)].1;
+include!("../clear/src/shared.rs");
+
+/// The part that Explorer loads. It is unpacked only when the option is turned on.
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clear/release/notch_clear.dll"));
+
+struct Link {
+    state: &'static State,
+    changed: isize,
+}
+
+/// Sets how solid the background is, leaving the icons alone. Does nothing if it is right already.
+/// Returns false if the helper could not be started.
+pub fn background(level: usize, covered: bool) -> bool {
+    static LINK: OnceLock<Option<Link>> = OnceLock::new();
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let solid = if covered { 100 } else { FADES[level.min(FADES.len() - 1)].1 };
+    if solid == 100 && LINK.get().is_none() {
+        return true;
+    }
+    let link = LINK.get_or_init(|| unsafe {
+        let state = open_state()?;
+        // Held until Notch ends, which is how the helper notices. It may be letting go of the last one.
+        let alive = CreateMutexW(None, true, ALIVE).ok()?;
+        WaitForSingleObject(alive, 1000);
+        state.solid.store(100, Relaxed);
+        Some(Link { state, changed: CreateEventW(None, false, false, CHANGED).ok()?.0 as isize })
+    });
+    let Some(link) = link else { return false };
+    if link.state.solid.swap(solid, Relaxed) != solid || !STARTED.load(Relaxed) {
+        unsafe {
+            let _ = SetEvent(HANDLE(link.changed as _));
+        }
+    }
+    if STARTED.swap(true, Relaxed) {
+        return true;
+    }
+    let ready = unsafe { OpenEventW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, READY).map(|e| CloseHandle(e)).is_ok() };
+    // A process of its own, because it has to load a large part of Windows for a moment.
+    ready || std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--clear-taskbar").spawn()).is_ok()
+}
+
+/// What the helper reports: pieces found, and its last error.
+pub fn background_report() -> (u32, u32) {
+    open_state().map_or((0, 0), |s| (s.found.load(Relaxed), s.error.load(Relaxed)))
+}
+
+/// Writes the helper to disk. Explorer keeps an old one open until the next sign-in, so each
+/// version has its own name.
+fn unpack() -> std::io::Result<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    HELPER.hash(&mut hash);
+    let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Notch");
+    std::fs::create_dir_all(&folder)?;
+    let file = folder.join(format!("taskbar-{:016x}.dll", hash.finish()));
+    for old in std::fs::read_dir(&folder)?.flatten().map(|e| e.path()) {
+        if old != file && old.file_name().is_some_and(|n| n.to_string_lossy().starts_with("taskbar-")) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    if std::fs::read(&file).ok().as_deref() != Some(HELPER) {
+        std::fs::write(&file, HELPER)?;
+    }
+    Ok(file)
+}
+
+/// Asks Windows to load the helper into Explorer, through the interface made for developer tools.
+pub fn load_helper() -> Result<()> {
+    type Start = unsafe extern "system" fn(PCWSTR, u32, PCWSTR, PCWSTR, GUID, PCWSTR) -> HRESULT;
+    let file = unpack().map_err(|e| Error::new(E_FAIL, e.to_string()))?;
     unsafe {
-        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
-            let mut after = None;
-            while let Ok(h) = FindWindowExW(None, after, class, None) {
-                after = Some(h);
-                let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                let layered = style & WS_EX_LAYERED.0 as isize != 0;
-                let mut now = 255u8;
-                if layered {
-                    let _ = GetLayeredWindowAttributes(h, None, Some(&mut now), None);
-                }
-                if now == solid {
-                    continue;
-                }
-                if !layered {
-                    SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
-                }
-                let _ = SetLayeredWindowAttributes(h, COLORREF(0), solid, LWA_ALPHA);
-                if solid == 255 {
-                    SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        let xaml = LoadLibraryExW(w!("Windows.UI.Xaml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let start = GetProcAddress(xaml, s!("InitializeXamlDiagnosticsEx")).ok_or_else(Error::from_win32)?;
+        let start: Start = std::mem::transmute(start);
+        // Each connection has a number, and some may be taken.
+        let file = HSTRING::from(file.as_path());
+        let mut result = E_FAIL;
+        // At sign-in the taskbar may still be on its way.
+        for wait in 0..30 {
+            if wait > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            let mut explorer = 0;
+            let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) else { continue };
+            GetWindowThreadProcessId(bar, Some(&mut explorer));
+            for n in 1..=100 {
+                let name = HSTRING::from(format!("VisualDiagConnection{n}"));
+                result = start(PCWSTR(name.as_ptr()), explorer, PCWSTR::null(), PCWSTR(file.as_ptr()), CLASS, PCWSTR::null());
+                if result != HRESULT::from_win32(ERROR_NOT_FOUND.0) {
+                    break;
                 }
             }
+            if result.is_ok() {
+                break;
+            }
         }
+        result.ok()
     }
 }
 
@@ -165,7 +241,6 @@ pub fn restore(before: &mut Before) {
     if let Some(old) = before.find("hide") {
         hide(old == Some(1));
     }
-    fade(0);
     tell();
     before.0.clear();
 }

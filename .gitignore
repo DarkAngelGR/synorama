@@ -7,3 +7,4 @@ config*.ini
 notes.txt
 shelf.txt
 log.txt
+/app/clear/target/

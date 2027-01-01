@@ -59,6 +59,7 @@ pub mod id {
     pub const HIDE: usize = 410;
     pub const FADE: usize = 411;
     pub const UNDO: usize = 412;
+    pub const ONLY_DESKTOP: usize = 413;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -156,6 +157,7 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             }
             add(Hit::Command(id::FADE), "See-through", "", button(taskbar::FADES[c.fade.min(3)].0));
             add(Hit::Command(id::HIDE), "Hide when unused", "", switch(taskbar::hides()));
+            add(Hit::Command(id::ONLY_DESKTOP), "Solid over apps", "", switch(c.fade_desktop));
             add(Hit::Command(id::UNDO), "All changes", "", button("Undo"));
         }
         SHORTCUTS => {
@@ -370,7 +372,7 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
         }
     }
     if view.section == TASKBAR {
-        for (i, line) in ["Undo puts back what you had before using Notch.", "Windows keeps its Widgets button to itself, so that stays in Windows settings."].iter().enumerate() {
+        for (i, line) in ["Solid over apps: not see-through while a window is maximized. Undo puts all back.", "Windows keeps its Widgets button to itself, so that stays in Windows settings."].iter().enumerate() {
             p.text(line, Rect::new(X + 2.0, TOP + 306.0 + i as f32 * 19.0, INNER, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
         }
     }
@@ -733,7 +735,7 @@ mod tests {
             }
         }
         // Everything the old tray menu could do is still reachable.
-        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
+        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 413, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
             assert!(seen.contains(&id), "{id} is missing");
         }
     }

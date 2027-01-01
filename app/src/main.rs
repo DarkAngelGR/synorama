@@ -75,6 +75,7 @@ const OPEN: usize = 6; // short hover pause before opening
 const CLIP: usize = 8; // read the clipboard, again if it was busy
 const REST: usize = 9; // a game has been up for a while
 const COPY: usize = 10; // the smaller copy is taking long: play the original meanwhile
+const CLEAR: usize = 12;
 const BACK: usize = 11; // return to the window the keyboard came from
 const LAYOUT: usize = 7; // apply a screen change once things are quiet
 
@@ -316,8 +317,13 @@ impl App {
             }
         }
         audio::listen(!quiet && !self.sleeping() && self.media.playing);
+        self.sync_taskbar();
         self.sync_timers();
         self.sync_keys();
+    }
+
+    fn sync_taskbar(&self) {
+        taskbar::background(self.config.fade, self.config.fade_desktop && self.covered);
     }
 
     /// Holds the shortcuts only while they can be used, so games get every key.
@@ -501,9 +507,6 @@ impl App {
                 self.extras.mixer.refresh();
             }
             self.extras.online.keep_fresh();
-            if self.config.fade > 0 && !self.quiet {
-                taskbar::fade(self.config.fade);
-            }
             self.refresh_library();
             self.show_outside();
             self.paint_settings();
@@ -1620,14 +1623,27 @@ fn command(owner: HWND, chosen: usize) {
                 with_app(|a| {
                     a.config.fade = i;
                     a.config.save();
+                    a.sync_taskbar();
                 });
-                taskbar::fade(i);
+                if i > 0 {
+                    unsafe {
+                        SetTimer(with_app(|a| a.main), CLEAR, 4000, None);
+                    }
+                }
             }
+        }
+        id::ONLY_DESKTOP => {
+            with_app(|a| {
+                a.config.fade_desktop = !a.config.fade_desktop;
+                a.config.save();
+                a.sync_taskbar();
+            });
         }
         id::UNDO => {
             with_app(|a| {
                 taskbar::restore(&mut a.config.taskbar);
                 a.config.fade = 0;
+                a.sync_taskbar();
                 a.config.save();
             });
         }
@@ -1862,6 +1878,16 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.paint_island();
                 }
                 DANCE => a.dance(),
+                CLEAR => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), CLEAR);
+                    }
+                    let (found, error) = taskbar::background_report();
+                    if a.config.fade > 0 && (found == 0 || error != 0) {
+                        config::log(&format!("see-through taskbar: {found} found, error {error:#x}"));
+                        a.balloon("This version of Windows does not let Notch change the taskbar background.");
+                    }
+                }
                 COPY => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), COPY);
@@ -2141,6 +2167,9 @@ fn run() -> Result<()> {
             // Give the previous copy and Explorer a moment.
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
+        if first.as_deref() == Some("--clear-taskbar") {
+            return taskbar::load_helper();
+        }
         if first.as_deref() == Some("--snapshot") {
             let folder = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
             return snapshot(&folder);
@@ -2300,9 +2329,6 @@ fn run() -> Result<()> {
         } else if !app.config.engine.is_empty() {
             engine::close_later(app.config.engine.clone());
         }
-        if app.config.fade > 0 {
-            taskbar::fade(app.config.fade);
-        }
         app.update_state();
         SetTimer(Some(main), TICK, 500, None);
         APP.set(Some(app));
@@ -2316,9 +2342,6 @@ fn run() -> Result<()> {
         }
 
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray);
-        if with_app(|a| a.config.fade > 0) == Some(true) {
-            taskbar::fade(0);
-        }
         APP.set(None); // removes the wallpaper window
     }
     Ok(())

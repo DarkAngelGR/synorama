@@ -4,4 +4,15 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\notch.manifest");
     println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
     println!("cargo:rerun-if-changed=notch.manifest");
+
+    // The part of Notch that Explorer loads, built into the program.
+    let out = std::env::var("OUT_DIR").unwrap();
+    let cargo = std::env::var("CARGO").unwrap();
+    let built = std::process::Command::new(cargo)
+        .args(["build", "--release", "--manifest-path", &format!("{dir}\\clear\\Cargo.toml"), "--target-dir", &format!("{out}\\clear")])
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .status();
+    assert!(built.is_ok_and(|s| s.success()), "the taskbar helper did not build");
+    println!("cargo:rerun-if-changed=clear/src");
+    println!("cargo:rerun-if-changed=clear/Cargo.toml");
 }

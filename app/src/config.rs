@@ -13,6 +13,9 @@ pub struct Config {
     pub locked: bool,
     pub game_mode: bool,
     pub low_fps: bool,
+    pub clipboard: bool,
+    /// Battery and headphone messages on the island.
+    pub alerts: bool,
 }
 
 pub fn folder() -> PathBuf {
@@ -39,6 +42,8 @@ impl Config {
             locked: false,
             game_mode: false,
             low_fps: false,
+            clipboard: true,
+            alerts: true,
         };
         let text = fs::read_to_string(folder().join("config.ini")).unwrap_or_default();
         for line in text.lines() {
@@ -49,6 +54,8 @@ impl Config {
                 "locked" => c.locked = value == "1",
                 "game_mode" => c.game_mode = value == "1",
                 "low_fps" => c.low_fps = value == "1",
+                "clipboard" => c.clipboard = value == "1",
+                "alerts" => c.alerts = value == "1",
                 _ => {
                     for i in 0..WIDGETS {
                         if key == format!("on{i}") {
@@ -70,8 +77,8 @@ impl Config {
 
     pub fn save(&self) {
         let mut out = format!(
-            "wallpaper={}\nvideo={}\nlocked={}\ngame_mode={}\nlow_fps={}\n",
-            self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8
+            "wallpaper={}\nvideo={}\nlocked={}\ngame_mode={}\nlow_fps={}\nclipboard={}\nalerts={}\n",
+            self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8, self.clipboard as u8, self.alerts as u8
         );
         for i in 0..WIDGETS {
             out += &format!("on{i}={}\n", self.widget_on[i] as u8);
@@ -101,6 +108,16 @@ pub fn save_notes(text: &str) -> bool {
             log(&format!("could not save notes: {e}"));
             false
         }
+    }
+}
+
+pub fn load_shelf() -> String {
+    fs::read_to_string(folder().join("shelf.txt")).unwrap_or_default()
+}
+
+pub fn save_shelf(text: &str) {
+    if let Err(e) = replace("shelf.txt", text) {
+        log(&format!("could not save the shelf: {e}"));
     }
 }
 

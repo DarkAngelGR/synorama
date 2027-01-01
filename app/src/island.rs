@@ -1,6 +1,9 @@
 ﻿//! The island at the top of the screen. Coordinates are device independent pixels.
 use crate::audio;
+use crate::clock::{Clock, Event, Kind};
 use crate::draw::*;
+use crate::mixer::Notice;
+use crate::pages::{self, Extras, Look, Page, TABS};
 use crate::system::{self, Media, Stats};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::SYSTEMTIME;
@@ -10,10 +13,9 @@ pub const HEIGHT: f32 = 244.0;
 
 const GREY: u32 = 0x8e8e93;
 const ORANGE: u32 = 0xff9f0a;
-const OPEN_W: f32 = 400.0;
-const LEFT: f32 = (WIDTH - OPEN_W) / 2.0;
+pub const OPEN_W: f32 = 400.0;
+pub const LEFT: f32 = (WIDTH - OPEN_W) / 2.0;
 const TOP: f32 = 3.0;
-const TIMER_MINUTES: [u64; 4] = [0, 5, 15, 25];
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
@@ -23,13 +25,29 @@ pub enum Hit {
     Seek,
     Mute,
     Volume,
-    Timer,
+    Tab(Page),
+    Clip(usize),
+    ClipRemove(usize),
+    ClipSwitch,
+    ClipClear,
+    Shelf(usize),
+    ShelfRemove(usize),
+    ShelfAll,
+    ShelfClear,
+    Speaker(usize),
+    AppMute(usize),
+    AppLevel(usize),
+    View(Kind),
+    Preset(usize),
+    StartPause,
+    Reset,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Open,
     Volume,
+    Notice,
     Alarm,
     Playing,
     Timer,
@@ -45,8 +63,12 @@ pub struct Island {
     pub hover: Option<Hit>,
     /// The closed pill shows the volume until this moment.
     pub volume_until: Option<Instant>,
-    timer_choice: usize,
-    timer_end: Option<Instant>,
+    pub page: Page,
+    pub scroll: usize,
+    /// Files are being held over the island.
+    pub dropping: bool,
+    notice: Option<(Notice, Instant)>,
+    pub clock: Clock,
     /// The countdown has finished and not been looked at yet.
     pub alarm: bool,
 }
@@ -84,31 +106,38 @@ impl Island {
             speed_h: 0.0,
             hover: None,
             volume_until: None,
-            timer_choice: 0,
-            timer_end: None,
+            page: Page::Home,
+            scroll: 0,
+            dropping: false,
+            notice: None,
+            clock: Clock::new(),
             alarm: false,
         }
     }
 
-    /// Off, 5, 15, 25 minutes, then off again.
-    pub fn cycle_timer(&mut self) {
-        self.timer_choice = (self.timer_choice + 1) % TIMER_MINUTES.len();
-        let minutes = TIMER_MINUTES[self.timer_choice];
-        self.timer_end = (minutes > 0).then(|| Instant::now() + Duration::from_secs(minutes * 60));
-        self.alarm = false;
+    pub fn show_page(&mut self, page: Page) {
+        (self.page, self.scroll, self.hover) = (page, 0, None);
     }
 
-    /// True once, at the moment the countdown ends.
+    /// Shows a short message while the island is closed.
+    pub fn say(&mut self, notice: Notice) {
+        self.notice = Some((notice, Instant::now() + Duration::from_millis(3500)));
+    }
+
+    /// True once, at the moment a countdown ends.
     pub fn timer_finished(&mut self) -> bool {
-        if self.timer_end.is_some_and(|end| Instant::now() >= end) {
-            (self.timer_end, self.timer_choice, self.alarm) = (None, 0, true);
-            return true;
+        let say = |text: &str| Notice { icon: "\u{E916}", text: text.into() };
+        match self.clock.poll(Instant::now()) {
+            Some(Event::TimerDone) => self.alarm = true,
+            Some(Event::BreakStarts) => self.say(say("Time for a break")),
+            Some(Event::FocusStarts) => self.say(say("Back to focus")),
+            None => return false,
         }
-        false
+        true
     }
 
-    fn remaining(&self) -> Option<f64> {
-        self.timer_end.map(|end| end.saturating_duration_since(Instant::now()).as_secs_f64().ceil())
+    fn message(&self) -> Option<&Notice> {
+        self.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(n, _)| n)
     }
 
     fn mode(&self, media: &Media) -> Mode {
@@ -116,11 +145,13 @@ impl Island {
             Mode::Open
         } else if self.volume_until.is_some_and(|t| Instant::now() < t) {
             Mode::Volume
+        } else if self.message().is_some() {
+            Mode::Notice
         } else if self.alarm {
             Mode::Alarm
         } else if media.playing {
             Mode::Playing
-        } else if self.timer_end.is_some() {
+        } else if self.clock.pill(Instant::now()).is_some() {
             Mode::Timer
         } else {
             Mode::Idle
@@ -129,10 +160,14 @@ impl Island {
 
     fn target(&self, media: &Media) -> (f32, f32) {
         match self.mode(media) {
-            Mode::Open => (OPEN_W, if media.has_song() { 226.0 } else { 138.0 }),
+            Mode::Open => (OPEN_W, if media.has_song() || self.page != Page::Home { 226.0 } else { 138.0 }),
+            Mode::Notice => {
+                let letters = self.message().map_or(0, |n| n.text.chars().count());
+                ((64.0 + letters as f32 * 7.4).clamp(160.0, 400.0), 34.0)
+            }
             Mode::Volume => (240.0, 34.0),
             Mode::Alarm => (200.0, 34.0),
-            Mode::Playing => (if self.timer_end.is_some() { 304.0 } else { 268.0 }, 34.0),
+            Mode::Playing => (if self.clock.pill(Instant::now()).is_some() { 304.0 } else { 268.0 }, 34.0),
             Mode::Timer => (156.0, 30.0),
             Mode::Idle => (104.0, 30.0),
         }
@@ -165,14 +200,15 @@ impl Island {
         Rect::new((WIDTH - self.w) / 2.0, TOP, self.w, self.h)
     }
 
-    fn timer_chip(&self, media: &Media) -> Rect {
-        let h = self.target(media).1;
-        Rect::new(WIDTH / 2.0 - 30.0, TOP + h - 31.0, 68.0, 22.0)
-    }
-
-    fn buttons(&self, media: &Media) -> Vec<(Hit, Rect)> {
-        let mut v = Vec::new();
+    fn buttons(&self, media: &Media, extras: &Extras) -> Vec<(Hit, Rect)> {
         if !self.open {
+            return Vec::new();
+        }
+        let footer = TOP + self.target(media).1 - 33.0;
+        let mut v: Vec<(Hit, Rect)> =
+            (0..TABS.len()).map(|i| (Hit::Tab(TABS[i].0), Rect::new(WIDTH / 2.0 - 83.0 + i as f32 * 30.0, footer, 30.0, 26.0))).collect();
+        if self.page != Page::Home {
+            v.extend(pages::buttons(self.page, self.scroll, extras, &self.clock));
             return v;
         }
         if media.has_song() {
@@ -187,15 +223,14 @@ impl Island {
         let bar = volume_bar(media.has_song());
         v.push((Hit::Mute, Rect::new(LEFT + 14.0, bar.y - 4.0, 32.0, 32.0)));
         v.push((Hit::Volume, bar));
-        v.push((Hit::Timer, self.timer_chip(media)));
         v
     }
 
-    pub fn hit(&self, media: &Media, x: f32, y: f32) -> Option<Hit> {
-        self.buttons(media).into_iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h)
+    pub fn hit(&self, media: &Media, extras: &Extras, x: f32, y: f32) -> Option<Hit> {
+        self.buttons(media, extras).into_iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h)
     }
 
-    pub fn draw(&self, p: &Painter, media: &Media, stats: &Stats, now: &SYSTEMTIME, seconds: f32) {
+    pub fn draw(&self, p: &Painter, media: &Media, extras: &Extras, stats: &Stats, now: &SYSTEMTIME, seconds: f32) {
         let body = self.body();
         let radius = if self.h < 44.0 { self.h / 2.0 } else { 32.0 };
         // An invisible strip up to the screen edge, so flicking the mouse to the top finds the pill.
@@ -234,7 +269,7 @@ impl Island {
         let middle = body.y + body.h / 2.0;
 
         match mode {
-            Mode::Open => self.draw_open(p, media, stats, now, seconds, &time, soft),
+            Mode::Open => self.draw_open(p, media, extras, stats, now, seconds, &time, soft),
             Mode::Volume => {
                 let (level, muted) = system::volume();
                 let icon = if muted { "\u{E74F}" } else { "\u{E767}" };
@@ -242,22 +277,29 @@ impl Island {
                 p.bar(Rect::new(body.x + 42.0, middle - 3.0, body.w - 98.0, 6.0), level, white);
                 p.text(&format!("{}%", (level * 100.0).round()), Rect::new(body.x + body.w - 52.0, body.y, 40.0, body.h), 12.0, true, white, Align::Right, TEXT, false);
             }
+            Mode::Notice => {
+                if let Some(n) = self.message() {
+                    p.text(n.icon, Rect::new(body.x + 10.0, body.y, 24.0, body.h), 14.0, false, white, Align::Center, ICONS, false);
+                    p.text(&n.text, Rect::new(body.x + 40.0, body.y, body.w - 54.0, body.h), 12.5, true, white, Align::Left, TEXT, false);
+                }
+            }
             Mode::Alarm => p.text("Time's up", body, 13.5, true, rgba(ORANGE, 1.0), Align::Center, TEXT, false),
             Mode::Playing => {
                 p.art(media.art.as_ref(), Rect::new(body.x + 8.0, middle - 12.0, 24.0, 24.0), 12.0);
                 let mut end = body.x + body.w - 34.0;
                 p.equalizer(end, middle, 20.0, audio::levels(), accent);
-                if let Some(left) = self.remaining() {
+                if let Some((left, going)) = self.clock.pill(Instant::now()) {
                     end -= 46.0;
-                    p.text(&clock_time(left), Rect::new(end, body.y, 40.0, body.h), 11.5, true, rgba(ORANGE, 1.0), Align::Right, TEXT, false);
+                    p.text(&clock_time(left), Rect::new(end, body.y, 40.0, body.h), 11.5, true, if going { rgba(ORANGE, 1.0) } else { grey }, Align::Right, TEXT, false);
                 }
                 let title = Rect::new(body.x + 42.0, body.y, end - body.x - 50.0, body.h);
                 p.text(&media.title, title, 12.0, true, white, Align::Left, TEXT, false);
             }
             Mode::Timer => {
                 p.text(&time, Rect::new(body.x + 16.0, body.y, 60.0, body.h), 13.5, true, white, Align::Left, TEXT, false);
-                let left = clock_time(self.remaining().unwrap_or(0.0));
-                p.text(&left, Rect::new(body.x + body.w - 76.0, body.y, 60.0, body.h), 13.5, true, rgba(ORANGE, 1.0), Align::Right, TEXT, false);
+                let (left, going) = self.clock.pill(Instant::now()).unwrap_or((0.0, false));
+                let left = clock_time(left);
+                p.text(&left, Rect::new(body.x + body.w - 76.0, body.y, 60.0, body.h), 13.5, true, if going { rgba(ORANGE, 1.0) } else { grey }, Align::Right, TEXT, false);
             }
             Mode::Idle => p.text(&time, body, 13.5, true, white, Align::Center, TEXT, false),
         }
@@ -266,13 +308,16 @@ impl Island {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_open(&self, p: &Painter, media: &Media, stats: &Stats, now: &SYSTEMTIME, seconds: f32, time: &str, soft: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F) {
+    fn draw_open(&self, p: &Painter, media: &Media, extras: &Extras, stats: &Stats, now: &SYSTEMTIME, seconds: f32, time: &str, soft: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F) {
         let body = self.body();
         let white = rgba(0xffffff, 1.0);
         let accent = rgba(media.accent(), 1.0);
         let weekday = DAYS[now.wDayOfWeek as usize % 7];
         let month = MONTHS[(now.wMonth as usize + 11) % 12];
-        if media.has_song() {
+        if self.page != Page::Home {
+            let look = Look { accent: media.accent(), hover: self.hover, scroll: self.scroll, dropping: self.dropping };
+            pages::draw(p, self.page, extras, &self.clock, &look);
+        } else if media.has_song() {
             p.art(media.art.as_ref(), Rect::new(LEFT + 20.0, 20.0, 66.0, 66.0), 14.0);
             p.marquee(&media.title, Rect::new(LEFT + 100.0, 28.0, 238.0, 24.0), 15.0, true, white, seconds);
             p.marquee(&media.artist, Rect::new(LEFT + 100.0, 52.0, 238.0, 20.0), 12.5, false, soft, seconds);
@@ -296,16 +341,20 @@ impl Island {
         }
 
         let (level, muted) = system::volume();
-        for (hit, r) in self.buttons(media) {
+        for (hit, r) in self.buttons(media, extras) {
             let hovered = self.hover == Some(hit);
             match hit {
                 Hit::Seek => {}
-                Hit::Timer => {
-                    let running = self.remaining();
-                    p.round(r, r.h / 2.0, rgba(0xffffff, if hovered { 0.22 } else { 0.11 }));
-                    let label = running.map(clock_time).unwrap_or_else(|| "+ Timer".to_string());
-                    let color = if running.is_some() { rgba(ORANGE, 1.0) } else { soft };
-                    p.text(&label, r, 11.0, running.is_some(), color, Align::Center, TEXT, false);
+                Hit::Tab(page) => {
+                    let (on, icon) = (self.page == page, TABS.iter().find(|t| t.0 == page).map_or("", |t| t.1));
+                    if on || hovered {
+                        p.round(Rect::new(r.x + 1.0, r.y + 1.0, 28.0, 24.0), 9.0, rgba(0xffffff, if on { 0.2 } else { 0.1 }));
+                    }
+                    // A dot on the timer tab while something is running.
+                    if page == Page::Timer && self.clock.pill(Instant::now()).is_some() {
+                        p.circle(r.x + 24.0, r.y + 6.0, 2.5, rgba(ORANGE, 1.0));
+                    }
+                    p.text(icon, r, 13.0, false, if on { white } else { soft }, Align::Center, ICONS, false);
                 }
                 Hit::Volume => {
                     let thickness = if hovered { 8.0 } else { 6.0 };
@@ -320,7 +369,7 @@ impl Island {
                     let icon = if media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
                     p.text(icon, r, 16.0, false, rgba(0x000000, 1.0), Align::Center, ICONS, false);
                 }
-                _ => {
+                Hit::Previous | Hit::Next | Hit::Mute => {
                     if hovered {
                         p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0, rgba(0xffffff, 0.16));
                     }
@@ -332,13 +381,16 @@ impl Island {
                     };
                     p.text(icon, r, 15.0, false, white, Align::Center, ICONS, false);
                 }
+                // Drawn by the page itself.
+                _ => {}
             }
         }
 
         let footer = body.y + body.h - 31.0;
-        let left = if media.has_song() { format!("{} {} {}  ·  {time}", &weekday[..3], now.wDay, &month[..3]) } else { "Notch".to_string() };
-        p.text(&left, Rect::new(LEFT + 22.0, footer, 138.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
+        let on_clock_page = !media.has_song() && self.page == Page::Home;
+        let left = if on_clock_page { "Notch".to_string() } else { format!("{} {} {}  ·  {time}", &weekday[..3], now.wDay, &month[..3]) };
+        p.text(&left, Rect::new(LEFT + 22.0, footer, 102.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
         let right = format!("CPU {}%  ·  RAM {}%", stats.cpu, stats.memory);
-        p.text(&right, Rect::new(LEFT + 238.0, footer, 140.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);
+        p.text(&right, Rect::new(LEFT + 272.0, footer, 110.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);
     }
 }

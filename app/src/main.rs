@@ -2,10 +2,16 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod clip;
+mod clock;
 mod config;
 mod draw;
 mod island;
+mod mixer;
 mod notes;
+mod pages;
+mod power;
+mod shelf;
 mod system;
 mod wallpaper;
 mod widgets;
@@ -13,6 +19,7 @@ mod widgets;
 use config::Config;
 use draw::{Factories, Surface};
 use island::Island;
+use pages::{Extras, Page};
 use std::cell::RefCell;
 use system::{Media, Stats};
 use wallpaper::Wallpaper;
@@ -23,8 +30,9 @@ use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -36,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_NOTES_SAVED: u32 = WM_APP + 2;
+const WM_MIXER: u32 = WM_APP + 3;
 const WM_MOUSE_LEFT: u32 = 0x02A3; // WM_MOUSELEAVE
 
 const TICK: usize = 1; // 500 ms: refresh information
@@ -44,6 +53,7 @@ const FRAME: usize = 3; // wallpaper, about 30 frames a second
 const CLOSE: usize = 4; // delayed island close
 const DANCE: usize = 5; // moving parts of the island
 const OPEN: usize = 6; // short hover pause before opening
+const CLIP: usize = 8; // read the clipboard, again if it was busy
 const LAYOUT: usize = 7; // apply a screen change once things are quiet
 
 const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
@@ -53,6 +63,23 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 struct Widget {
     hwnd: HWND,
     surface: Surface,
+}
+
+/// What the held mouse button is moving.
+#[derive(Clone, PartialEq)]
+enum Hold {
+    Nothing,
+    Volume,
+    App(String),
+    /// Pressed on shelf files at this point; a drag starts once the mouse moves.
+    Files(Vec<std::path::PathBuf>, f32, f32),
+}
+
+/// Work that has to wait until the app is free, because Windows calls back into it.
+enum After {
+    Nothing,
+    Copy(String),
+    DragOut(Vec<std::path::PathBuf>),
 }
 
 struct App {
@@ -76,7 +103,12 @@ struct App {
     asleep: [bool; 3],
     covered: bool,
     tracking: bool,
-    dragging_volume: bool,
+    hold: Hold,
+    /// Files from the shelf are on their way out.
+    dragging_out: bool,
+    extras: Extras,
+    battery: power::Watch,
+    clip_tries: u32,
     widget_hover: Option<(usize, widgets::Hit)>,
     frame_timer: bool,
     dance_timer: bool,
@@ -100,8 +132,8 @@ impl App {
     fn paint_island(&mut self) {
         let time = now();
         let seconds = self.started.elapsed().as_secs_f32();
-        let (island, media, stats) = (&self.island, &self.media, &self.stats);
-        self.island_surface.paint(&self.f, |p| island.draw(p, media, stats, &time, seconds));
+        let (island, media, extras, stats) = (&self.island, &self.media, &self.extras, &self.stats);
+        self.island_surface.paint(&self.f, |p| island.draw(p, media, extras, stats, &time, seconds));
         self.island_surface.present(self.island_hwnd);
     }
 
@@ -164,7 +196,7 @@ impl App {
         if quiet != self.quiet {
             self.quiet = quiet;
             if quiet {
-                (self.island.open, self.island.hover) = (false, None);
+                (self.island.open, self.island.hover, self.island.dropping) = (false, None, false);
                 self.island.settle(&self.media);
             }
             unsafe {
@@ -190,6 +222,13 @@ impl App {
         if self.ticks % 2 == 0 {
             self.media.refresh(&self.f);
             self.stats.refresh();
+            if self.island.open && self.island.page == Page::Sound {
+                self.extras.mixer.refresh();
+            }
+            // Checked even with messages off, so turning them on does not report old news.
+            if let Some(notice) = self.battery.check(power::read()).filter(|_| self.config.alerts) {
+                self.island.say(notice);
+            }
             if !self.covered {
                 self.paint_widgets();
             }
@@ -377,12 +416,125 @@ impl App {
         self.paint_island();
     }
 
+    fn show_page(&mut self, page: Page) {
+        self.island.show_page(page);
+        if page == Page::Sound {
+            self.extras.mixer.refresh();
+        }
+        self.animate();
+    }
+
+    fn set_app_level(&mut self, name: &str, x: f32) {
+        let bar = pages::app_bar();
+        self.extras.mixer.set_level(name, (x - bar.x) / bar.w);
+        self.paint_island();
+    }
+
+    /// Carries out a click on the open island.
+    fn click(&mut self, hit: island::Hit, x: f32, y: f32) -> After {
+        use island::Hit::*;
+        let now = std::time::Instant::now();
+        let files = |a: &App| a.extras.shelf.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+        match hit {
+            Seek => {
+                let bar = island::seek_bar();
+                self.media.seek((x - bar.x) / bar.w);
+            }
+            Previous => self.media.previous(),
+            Play => self.media.toggle(),
+            Next => self.media.next(),
+            Mute => system::toggle_mute(),
+            Volume => {
+                self.hold = Hold::Volume;
+                self.set_volume_from(x);
+            }
+            Tab(page) => self.show_page(page),
+            Clip(i) => {
+                if let Some(text) = self.extras.clips.items.get(i) {
+                    self.extras.copied = Some(now);
+                    self.island.scroll = 0;
+                    return After::Copy(text.clone());
+                }
+            }
+            ClipRemove(i) => self.extras.clips.remove(i),
+            ClipClear => self.extras.clips.items.clear(),
+            ClipSwitch => self.switch_clipboard(),
+            Shelf(i) => {
+                if let Some(item) = self.extras.shelf.items.get(i) {
+                    self.hold = Hold::Files(vec![item.path.clone()], x, y);
+                }
+            }
+            ShelfAll => self.hold = Hold::Files(files(self), x, y),
+            ShelfRemove(i) => self.extras.shelf.remove(i),
+            ShelfClear => self.extras.shelf.clear(),
+            Speaker(i) => self.extras.mixer.use_device(i),
+            AppMute(i) => self.extras.mixer.toggle_mute(i),
+            AppLevel(i) => {
+                if let Some(name) = self.extras.mixer.apps.get(i).map(|a| a.name.clone()) {
+                    self.set_app_level(&name, x);
+                    self.hold = Hold::App(name);
+                }
+            }
+            View(kind) => self.island.clock.view = kind,
+            Preset(i) => self.island.clock.preset(clock::PRESETS[i], now),
+            StartPause => {
+                self.island.alarm = false;
+                self.island.clock.toggle(now);
+            }
+            Reset => self.island.clock.reset(),
+        }
+        // The list may have become shorter.
+        self.island.scroll = self.island.scroll.min(pages::furthest(self.island.page, &self.extras));
+        After::Nothing
+    }
+
+    /// Turning it off also forgets what was copied.
+    fn switch_clipboard(&mut self) {
+        self.config.clipboard = !self.config.clipboard;
+        self.extras.clips_on = self.config.clipboard;
+        self.extras.clips.items.clear();
+        self.config.save();
+    }
+
+    /// Files dragged over, away from, or onto the island. Returns whether they are welcome.
+    fn files(&mut self, drag: shelf::Drag) -> bool {
+        if self.quiet || self.dragging_out {
+            return false;
+        }
+        match drag {
+            shelf::Drag::Over => {
+                unsafe {
+                    let _ = KillTimer(Some(self.main), CLOSE);
+                }
+                self.open_island();
+                self.show_page(Page::Shelf);
+                self.island.dropping = true;
+            }
+            shelf::Drag::Left => self.end_drop(350),
+            shelf::Drag::Dropped(paths) => {
+                self.extras.shelf.add(&self.f, paths);
+                self.island.scroll = pages::furthest(Page::Shelf, &self.extras);
+                self.end_drop(1500);
+            }
+        }
+        self.paint_island();
+        true
+    }
+
+    fn end_drop(&mut self, wait: u32) {
+        self.island.dropping = false;
+        unsafe {
+            SetTimer(Some(self.main), CLOSE, wait, None);
+        }
+    }
+
     fn open_island(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.main), OPEN);
         }
         if !self.island.open {
             self.island.open = true;
+            self.island.show_page(Page::Home);
             self.island.alarm = false;
             self.island.volume_until = None;
             self.media.refresh(&self.f);
@@ -407,10 +559,43 @@ fn point(lparam: LPARAM, scale: f32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
+/// Does the part of a click or drag that must happen while the app is free.
+fn finish(hwnd: HWND, after: After) {
+    match after {
+        After::Nothing => {}
+        After::Copy(text) => {
+            if let Some(main) = with_app(|a| a.main) {
+                if !clip::write(main, &text) {
+                    with_app(|a| a.extras.copied = None);
+                }
+            }
+        }
+        After::DragOut(paths) => {
+            let result = unsafe {
+                let _ = ReleaseCapture();
+                // Returns once the files have been dropped somewhere.
+                shelf::drag_out(&paths)
+            };
+            with_app(|a| {
+                (a.dragging_out, a.tracking) = (false, false);
+                if let Err(e) = result {
+                    config::log(&format!("could not drag from the shelf: {e}"));
+                    a.balloon("That file could not be found. It may have been moved or deleted.");
+                }
+                unsafe {
+                    SetTimer(Some(a.main), CLOSE, 350, None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            });
+        }
+    }
+}
+
 extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
+            let mut after = After::Nothing;
             with_app(|a| {
                 let (x, y) = point(lparam, a.scale);
                 if !a.tracking {
@@ -424,15 +609,23 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         }
                     }
                 }
-                if a.dragging_volume {
-                    a.set_volume_from(x);
+                match a.hold.clone() {
+                    Hold::Volume => a.set_volume_from(x),
+                    Hold::App(name) => a.set_app_level(&name, x),
+                    Hold::Files(paths, px, py) if (x - px).abs() + (y - py).abs() > 6.0 => {
+                        a.hold = Hold::Nothing;
+                        a.dragging_out = true;
+                        after = After::DragOut(paths);
+                    }
+                    _ => {}
                 }
-                let hover = a.island.hit(&a.media, x, y);
+                let hover = a.island.hit(&a.media, &a.extras, x, y);
                 if hover != a.island.hover {
                     a.island.hover = hover;
                     a.paint_island();
                 }
             });
+            finish(hwnd, after);
         }
         WM_MOUSE_LEFT => {
             with_app(|a| {
@@ -447,6 +640,7 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             });
         }
         WM_LBUTTONDOWN => {
+            let (mut after, mut holding) = (After::Nothing, false);
             with_app(|a| {
                 let (x, y) = point(lparam, a.scale);
                 if !a.island.open {
@@ -454,31 +648,23 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     a.paint_island();
                     return;
                 }
-                match a.island.hit(&a.media, x, y) {
-                    Some(island::Hit::Seek) => {
-                        let bar = island::seek_bar();
-                        a.media.seek((x - bar.x) / bar.w);
-                    }
-                    Some(island::Hit::Timer) => a.island.cycle_timer(),
-                    Some(island::Hit::Previous) => a.media.previous(),
-                    Some(island::Hit::Play) => a.media.toggle(),
-                    Some(island::Hit::Next) => a.media.next(),
-                    Some(island::Hit::Mute) => system::toggle_mute(),
-                    Some(island::Hit::Volume) => {
-                        a.dragging_volume = true;
-                        unsafe {
-                            SetCapture(hwnd);
-                        }
-                        a.set_volume_from(x);
-                    }
-                    None => {}
+                if let Some(hit) = a.island.hit(&a.media, &a.extras, x, y) {
+                    after = a.click(hit, x, y);
                 }
+                holding = a.hold != Hold::Nothing;
+                a.animate();
                 a.paint_island();
             });
+            if holding {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
+            finish(hwnd, after);
         }
         // Dragging also ends if Windows takes the mouse away.
         WM_CAPTURECHANGED | WM_CANCELMODE => {
-            with_app(|a| a.dragging_volume = false);
+            with_app(|a| a.hold = Hold::Nothing);
         }
         WM_MBUTTONDOWN => {
             with_app(|a| {
@@ -487,15 +673,34 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             });
         }
         WM_LBUTTONUP => {
-            if with_app(|a| std::mem::take(&mut a.dragging_volume)) == Some(true) {
+            let held = with_app(|a| std::mem::replace(&mut a.hold, Hold::Nothing)).unwrap_or(Hold::Nothing);
+            if held != Hold::Nothing {
                 unsafe {
                     let _ = ReleaseCapture();
+                }
+            }
+            // A click without a drag shows a single file in its folder.
+            if let Hold::Files(paths, x, y) = held {
+                let single = with_app(|a| matches!(a.island.hit(&a.media, &a.extras, x, y), Some(island::Hit::Shelf(_))));
+                if single == Some(true) {
+                    paths.iter().for_each(|p| shelf::reveal(p));
                 }
             }
         }
         WM_MOUSEWHEEL => {
             let up = ((wparam.0 >> 16) & 0xffff) as i16 > 0;
             with_app(|a| {
+                if a.island.open && a.island.page != Page::Home {
+                    if a.island.page == Page::Timer {
+                        a.island.clock.adjust(up);
+                    } else {
+                        let furthest = pages::furthest(a.island.page, &a.extras);
+                        a.island.scroll = if up { a.island.scroll.saturating_sub(1) } else { (a.island.scroll + 1).min(furthest) };
+                        a.island.hover = None;
+                    }
+                    a.paint_island();
+                    return;
+                }
                 system::set_volume(system::volume().0 + if up { 0.02 } else { -0.02 });
                 if !a.island.open {
                     a.island.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
@@ -680,6 +885,8 @@ fn menu(main: HWND) {
         add(items, 210, "Lock positions", c.locked);
         add(items, 211, "Reset positions", false);
         add(root, 302, "Game mode (hide island, pause wallpaper)", c.game_mode);
+        add(root, 303, "Clipboard history", c.clipboard);
+        add(root, 304, "Battery and headphone messages", c.alerts);
         add(root, 300, "Start with Windows", starts_with_windows());
         add(root, 301, "Quit Notch", false);
         let mut cursor = POINT::default();
@@ -747,6 +954,18 @@ fn menu(main: HWND) {
                 a.paint_island();
             });
         }
+        303 => {
+            with_app(|a| {
+                a.switch_clipboard();
+                a.paint_island();
+            });
+        }
+        304 => {
+            with_app(|a| {
+                a.config.alerts = !a.config.alerts;
+                a.config.save();
+            });
+        }
         200..=203 => {
             with_app(|a| {
                 let k = chosen - 200;
@@ -768,6 +987,50 @@ fn menu(main: HWND) {
 
 extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_MIXER => {
+            with_app(|a| {
+                let hold = matches!(a.hold, Hold::App(_));
+                for notice in a.extras.mixer.collect(hold) {
+                    if a.config.alerts && !a.quiet {
+                        a.island.say(notice);
+                    }
+                }
+                a.island.scroll = a.island.scroll.min(pages::furthest(a.island.page, &a.extras));
+                a.animate();
+                a.paint_island();
+            });
+        }
+        WM_CLIPBOARDUPDATE => {
+            with_app(|a| a.clip_tries = 0);
+            // A short wait lets the program that copied finish.
+            unsafe {
+                SetTimer(Some(hwnd), CLIP, 60, None);
+            }
+        }
+        WM_TIMER if wparam.0 == CLIP => {
+            if with_app(|a| a.config.clipboard) != Some(true) {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), CLIP);
+                }
+                return LRESULT(0);
+            }
+            // Read while the app is free: a slow program can make this call back.
+            let found = clip::read(hwnd);
+            with_app(|a| {
+                a.clip_tries += 1;
+                if !matches!(found, clip::Read::Busy) || a.clip_tries > 8 {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), CLIP);
+                    }
+                }
+                if let clip::Read::Text(text) = found {
+                    a.extras.clips.add(text);
+                    if a.island.open {
+                        a.paint_island();
+                    }
+                }
+            });
+        }
         WM_TIMER => {
             with_app(|a| match wparam.0 {
                 TICK => a.tick(),
@@ -807,7 +1070,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     unsafe {
                         let _ = KillTimer(Some(hwnd), CLOSE);
                     }
-                    if !a.tracking && !a.dragging_volume {
+                    if !a.tracking && a.hold == Hold::Nothing && !a.island.dropping {
                         a.island.open = false;
                         a.island.hover = None;
                         a.animate();
@@ -911,16 +1174,50 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     stats.refresh();
     let time = now();
     let mut island = Island::new();
-    for (name, open) in [("island-closed", false), ("island-open", true), ("island-volume", false)] {
-        island.open = open;
-        if name == "island-volume" {
-            island.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
-        }
+    let mut extras = Extras { clips_on: true, ..Default::default() };
+    for text in ["meet at 7 by the station", "https://example.com/a/very/long/link/that/needs/to/be/cut/short?really=yes", "let total = items.iter().sum();", "#1e90ff", "Shopping: eggs, milk, bread", "sixth one"] {
+        extras.clips.add(text.into());
+    }
+    extras.shelf = shelf::Shelf::sample(&f);
+    extras.mixer.devices = [("Headphones (WH-1000XM5)", true), ("Speakers (Realtek(R) Audio)", false)]
+        .map(|(name, current)| mixer::Device { id: String::new(), name: name.into(), current })
+        .into();
+    extras.mixer.apps = [("Discord", 0.8, false), ("Spotify", 0.45, false), ("Valorant", 0.6, true), ("System sounds", 1.0, false)]
+        .map(|(name, level, muted)| mixer::AppVolume { name: name.into(), level, muted })
+        .into();
+    let shot = |name: &str, island: &mut Island, extras: &Extras| -> Result<()> {
         island.settle(&media);
         let s = Surface::new(&f, island::WIDTH as i32, island::HEIGHT as i32, 1.0)?;
-        s.paint(&f, |p| island.draw(p, &media, &stats, &time, 1.3));
+        s.paint(&f, |p| island.draw(p, &media, extras, &stats, &time, 1.3));
         let _ = s.save_bmp(&folder.join(format!("{name}.bmp")));
+        Ok(())
+    };
+    shot("island-closed", &mut island, &extras)?;
+    island.open = true;
+    shot("island-open", &mut island, &extras)?;
+    for (name, page, hover) in [
+        ("page-clipboard", Page::Clipboard, Some(island::Hit::Clip(1))),
+        ("page-shelf", Page::Shelf, Some(island::Hit::Shelf(1))),
+        ("page-sound", Page::Sound, None),
+        ("page-timer", Page::Timer, None),
+    ] {
+        island.show_page(page);
+        island.hover = hover;
+        shot(name, &mut island, &extras)?;
     }
+    island.clock.view = clock::Kind::Focus;
+    island.clock.toggle(std::time::Instant::now());
+    shot("page-focus", &mut island, &extras)?;
+    island.show_page(Page::Shelf);
+    island.dropping = true;
+    shot("page-dropping", &mut island, &extras)?;
+    shot("page-empty", &mut island, &Extras::default())?;
+    island.open = false;
+    shot("island-timer", &mut island, &extras)?;
+    island.say(mixer::Notice { icon: "\u{E7F6}", text: "WH-1000XM5  ·  80%".into() });
+    shot("island-notice", &mut island, &extras)?;
+    island.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    shot("island-volume", &mut island, &extras)?;
     for (kind, (w, h)) in widgets::SIZES.iter().enumerate() {
         let m = 2.0 * widgets::MARGIN;
         let s = Surface::new(&f, (*w + m) as i32, (*h + m) as i32, 1.0)?;
@@ -933,7 +1230,8 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
 fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        // Needed for dragging files in and out.
+        OleInitialize(None)?;
 
         let mut args = std::env::args().skip(1);
         let first = args.next();
@@ -1022,6 +1320,13 @@ fn run() -> Result<()> {
         let _ = WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
         let _ = RegisterPowerSettingNotification(HANDLE(main.0), &DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
 
+        let target: IDropTarget = shelf::Target { tell: |drag| with_app(|a| a.files(drag)).unwrap_or(false), welcome: false.into() }.into();
+        if let Err(e) = RegisterDragDrop(island_hwnd, &target) {
+            config::log(&format!("dropping files will not work: {e}"));
+        }
+        let _ = AddClipboardFormatListener(main);
+
+        let extras = Extras { clips_on: config.clipboard, shelf: shelf::Shelf::load(&f), mixer: mixer::Mixer::start(main, WM_MIXER), ..Default::default() };
         let media = Media::new();
         let mut stats = Stats::default();
         stats.refresh();
@@ -1044,7 +1349,11 @@ fn run() -> Result<()> {
             asleep: [false; 3],
             covered: false,
             tracking: false,
-            dragging_volume: false,
+            hold: Hold::Nothing,
+            dragging_out: false,
+            extras,
+            battery: power::Watch::default(),
+            clip_tries: 0,
             widget_hover: None,
             frame_timer: false,
             dance_timer: false,

@@ -309,6 +309,15 @@ impl Painter<'_> {
         }
     }
 
+    /// A plain picture, such as a file icon.
+    pub fn picture(&self, source: &IWICBitmapSource, r: Rect) {
+        unsafe {
+            if let Ok(bitmap) = self.rt.CreateBitmapFromWicBitmap(source, None) {
+                self.rt.DrawBitmap(&bitmap, Some(&r.d2d()), self.opacity.get(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        }
+    }
+
     /// Album art with rounded corners, or a placeholder.
     pub fn art(&self, art: Option<&IWICBitmapSource>, r: Rect, radius: f32) {
         self.round(r, radius, rgba(0x2c2c2e, 1.0));

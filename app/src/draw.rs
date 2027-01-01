@@ -204,20 +204,6 @@ impl Painter<'_> {
         self.unclip();
     }
 
-    /// A soft round glow that fades to nothing.
-    pub fn glow(&self, x: f32, y: f32, radius: f32, color: D2D1_COLOR_F) {
-        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color }, D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { a: 0.0, ..color } }];
-        unsafe {
-            let Ok(list) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
-            let center = Vector2 { X: x, Y: y };
-            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center, radiusX: radius, radiusY: radius, ..Default::default() };
-            if let Ok(brush) = self.rt.CreateRadialGradientBrush(&props, None, &list) {
-                brush.SetOpacity(self.opacity.get());
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: radius, radiusY: radius }, &brush);
-            }
-        }
-    }
-
     /// Moves the origin, so a card can be drawn with room around it for its shadow.
     pub fn offset(&self, x: f32, y: f32) {
         unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };

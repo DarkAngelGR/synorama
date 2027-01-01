@@ -13,6 +13,7 @@ mod notes;
 mod online;
 mod pages;
 mod power;
+mod scenes;
 mod shelf;
 mod shrink;
 mod system;
@@ -60,6 +61,7 @@ const DANCE: usize = 5; // moving parts of the island
 const OPEN: usize = 6; // short hover pause before opening
 const CLIP: usize = 8; // read the clipboard, again if it was busy
 const REST: usize = 9; // a game has been up for a while
+const COPY: usize = 10; // the smaller copy is taking long: play the original meanwhile
 const LAYOUT: usize = 7; // apply a screen change once things are quiet
 
 const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
@@ -113,6 +115,8 @@ struct App {
     /// The copy of the video that has been made or tried, so it is done only once.
     copy_tried: Option<std::path::PathBuf>,
     playing_copy: Option<std::path::PathBuf>,
+    /// The chosen video has not started, because its copy is nearly ready.
+    waiting_copy: bool,
     /// The screen is locked, off or the PC is going to sleep.
     asleep: [bool; 3],
     covered: bool,
@@ -176,6 +180,10 @@ impl App {
         self.asleep.contains(&true)
     }
 
+    fn frame_time(&self) -> u32 {
+        self.wallpaper.as_ref().map_or(33, |w| w.interval()) * if self.config.low_fps { 2 } else { 1 }
+    }
+
     /// Runs the fast timers only while something on screen is actually moving.
     fn sync_timers(&mut self) {
         let frame = self.wallpaper.as_ref().is_some_and(|w| w.animated());
@@ -184,7 +192,7 @@ impl App {
             if frame != self.frame_timer {
                 self.frame_timer = frame;
                 if frame {
-                    SetTimer(Some(self.main), FRAME, if self.config.low_fps { 66 } else { 33 }, None);
+                    SetTimer(Some(self.main), FRAME, self.frame_time(), None);
                 } else {
                     let _ = KillTimer(Some(self.main), FRAME);
                 }
@@ -219,7 +227,7 @@ impl App {
                 let _ = ShowWindow(self.island_hwnd, if quiet { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
         }
-        // Behind a game the wallpaper cannot be seen, so give its graphics memory back.
+        // Behind a game a video cannot be seen, so give its graphics memory back.
         // The wait keeps quick trips to the desktop smooth.
         if full != self.full {
             self.full = full;
@@ -295,30 +303,45 @@ impl App {
     }
 
     /// The screen-sized copy of the chosen video if there is one. Otherwise the video itself,
-    /// while a copy is made in the background.
-    fn video_to_play(&mut self) -> String {
-        self.playing_copy = None;
+    /// while a copy is made in the background. None means: wait a moment for the copy.
+    fn video_to_play(&mut self) -> Option<String> {
+        (self.playing_copy, self.waiting_copy) = (None, false);
         let video = std::path::PathBuf::from(&self.config.video);
-        let Some(copy) = shrink::place(&video, self.screen) else { return self.config.video.clone() };
+        let Some(copy) = shrink::place(&video, self.screen) else { return Some(self.config.video.clone()) };
         if copy.is_file() {
             self.playing_copy = Some(copy.clone());
-            return copy.to_string_lossy().into_owned();
+            return Some(copy.to_string_lossy().into_owned());
         }
         if self.copy_tried.as_ref() != Some(&copy) {
             self.copy_tried = Some(copy.clone());
             let (screen, main) = (self.screen, self.main.0 as isize);
-            std::thread::spawn(move || match shrink::make(&video, &copy, screen) {
-                Ok(shrink::Outcome::Made) => {
-                    shrink::tidy(Some(&copy));
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(main as _)), WM_SHRUNK, WPARAM(0), LPARAM(0));
+            std::thread::spawn(move || {
+                let made = match shrink::make(&video, &copy, screen) {
+                    Ok(shrink::Outcome::Made) => {
+                        shrink::tidy(Some(&copy));
+                        true
                     }
+                    Ok(shrink::Outcome::Fine) => {
+                        shrink::tidy(None);
+                        false
+                    }
+                    Err(e) => {
+                        config::log(&format!("could not make a smaller copy of the video, playing it as it is: {e}"));
+                        false
+                    }
+                };
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(main as _)), WM_SHRUNK, WPARAM(made as usize), LPARAM(0));
                 }
-                Ok(shrink::Outcome::Fine) => shrink::tidy(None),
-                Err(e) => config::log(&format!("could not make a smaller copy of the video, playing it as it is: {e}")),
             });
+            // Starting a huge video only to replace it a second later would leave memory in use.
+            self.waiting_copy = true;
+            unsafe {
+                SetTimer(Some(self.main), COPY, 5000, None);
+            }
+            return None;
         }
-        self.config.video.clone()
+        Some(self.config.video.clone())
     }
 
     /// Switches wallpaper, keeping the old one if the new one cannot start.
@@ -333,7 +356,13 @@ impl App {
                 }
             }
         } else {
-            let video = if choice == 4 { self.video_to_play() } else { String::new() };
+            let Some(video) = (if choice == 4 { self.video_to_play() } else { Some(String::new()) }) else {
+                if self.config.wallpaper != 4 {
+                    self.config.wallpaper = 4;
+                    self.config.save();
+                }
+                return;
+            };
             match Wallpaper::new(choice, &video, self.screen.0, self.screen.1) {
                 Ok(mut w) => {
                     w.frame(0.0);
@@ -1139,7 +1168,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_SHRUNK => {
             with_app(|a| {
-                if a.config.wallpaper == 4 && a.playing_copy.is_none() && !a.resting {
+                if a.config.wallpaper == 4 && a.playing_copy.is_none() && !a.resting && (a.waiting_copy || wparam.0 == 1) {
                     a.set_wallpaper(4);
                 }
             });
@@ -1201,21 +1230,28 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.paint_island();
                 }
                 DANCE => a.paint_island(),
+                COPY => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), COPY);
+                    }
+                    if a.waiting_copy && a.config.wallpaper == 4 && !a.resting {
+                        a.set_wallpaper(4);
+                    }
+                }
                 REST => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), REST);
                     }
-                    if a.full && a.wallpaper.is_some() {
+                    if a.full && a.wallpaper.as_ref().is_some_and(|w| w.is_video()) {
                         a.wallpaper = None;
                         a.resting = true;
                         a.sync_timers();
                     }
                 }
                 FRAME => {
-                    let step = if a.config.low_fps { 0.066 } else { 0.033 };
-                    if a.wallpaper.as_mut().is_some_and(|w| !w.frame(step)) {
-                        a.wallpaper = None;
-                        a.set_wallpaper(a.config.wallpaper);
+                    let step = a.frame_time() as f32 / 1000.0;
+                    if let Some(w) = &mut a.wallpaper {
+                        w.frame(step);
                     }
                 }
                 OPEN => {
@@ -1306,10 +1342,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
-}
-
-extern "system" fn plain_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 fn register(name: PCWSTR, proc_: WNDPROC) {
@@ -1444,7 +1476,7 @@ fn run() -> Result<()> {
         register(w!("NotchMain"), Some(main_proc));
         register(w!("NotchIsland"), Some(island_proc));
         register(w!("NotchWidget"), Some(widget_proc));
-        register(w!("NotchWallpaper"), Some(plain_proc));
+        register(w!("NotchWallpaper"), Some(wallpaper::procedure));
         notes::register();
         town::register();
 
@@ -1547,6 +1579,7 @@ fn run() -> Result<()> {
             resting: false,
             copy_tried: None,
             playing_copy: None,
+            waiting_copy: false,
             asleep: [false; 3],
             covered: false,
             tracking: false,

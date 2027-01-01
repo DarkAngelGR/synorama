@@ -66,3 +66,7 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Keeps the picture tests quick.
+[profile.dev]
+opt-level = 1

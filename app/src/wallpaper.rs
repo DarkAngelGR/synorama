@@ -1,15 +1,13 @@
 //! Live wallpaper: a window placed behind the desktop icons.
 use crate::config;
-use crate::draw::*;
+use crate::scenes::{self, Scene};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_numerics::Vector2;
 
 pub const NAMES: [&str; 5] = ["Off", "Waves", "Aurora", "Starfield", "My video"];
 
@@ -30,8 +28,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 }
 
 enum Content {
-    /// Has its own drawing library, so the graphics device goes away together with the wallpaper.
-    Scene { target: ID2D1HwndRenderTarget, tools: Box<Factories>, kind: u32, time: f32 },
+    Scene(Scene),
     Video(IMFMediaEngine),
 }
 
@@ -39,6 +36,21 @@ pub struct Wallpaper {
     pub hwnd: HWND,
     content: Content,
     paused: bool,
+}
+
+/// Windows asks for a repaint when it has wiped the window.
+pub extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            scenes::REDRAW.store(true, Ordering::Relaxed);
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 /// Creates a child of the desktop that sits under the icons.
@@ -132,21 +144,25 @@ impl Wallpaper {
                 engine.SetSource(&BSTR::from(video))?;
                 return Ok(Content::Video(engine));
             }
-            let properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd,
-                pixelSize: D2D_SIZE_U { width: width as u32, height: height as u32 },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
-            let base = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
-            let tools = Box::new(Factories::new()?);
-            let target = tools.d2d.CreateHwndRenderTarget(&base, &properties)?;
-            Ok(Content::Scene { target, tools, kind: choice, time: 0.0 })
+            Ok(Content::Scene(Scene::new(hwnd, choice, width, height)))
         }
     }
 
     /// True for the built-in scenes, which need a frame timer.
     pub fn animated(&self) -> bool {
-        matches!(self.content, Content::Scene { .. }) && !self.paused
+        matches!(self.content, Content::Scene(_)) && !self.paused
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self.content, Content::Video(_))
+    }
+
+    /// Milliseconds between frames.
+    pub fn interval(&self) -> u32 {
+        match &self.content {
+            Content::Scene(s) => s.interval(),
+            Content::Video(_) => 1000,
+        }
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -165,26 +181,10 @@ impl Wallpaper {
     }
 
     /// Draws the next frame of a built-in scene. Videos draw themselves.
-    /// Returns false when the graphics device was lost and the wallpaper must be rebuilt.
-    pub fn frame(&mut self, seconds: f32) -> bool {
-        if let Content::Scene { target, tools, kind, time } = &mut self.content {
-            *time += seconds;
-            unsafe {
-                let Ok(rt) = target.cast::<ID2D1RenderTarget>() else { return true };
-                let size = rt.GetSize();
-                rt.BeginDraw();
-                let painter = Painter { rt: rt.clone(), f: tools, opacity: 1.0.into() };
-                match kind {
-                    1 => waves(&painter, size.width, size.height, *time),
-                    2 => aurora(&painter, size.width, size.height, *time),
-                    _ => starfield(&painter, size.width, size.height, *time),
-                }
-                if let Err(e) = rt.EndDraw(None, None) {
-                    return e.code() != D2DERR_RECREATE_TARGET;
-                }
-            }
+    pub fn frame(&mut self, seconds: f32) {
+        if let Content::Scene(s) = &mut self.content {
+            s.frame(seconds);
         }
-        true
     }
 }
 
@@ -199,86 +199,48 @@ impl Drop for Wallpaper {
     }
 }
 
-fn background(p: &Painter, w: f32, h: f32, top: u32, bottom: u32) {
-    p.gradient(Rect::new(0.0, 0.0, w, h), 0.0, rgba(top, 1.0), rgba(bottom, 1.0));
-}
-
-/// Fills everything below a moving curve.
-fn wave(p: &Painter, w: f32, h: f32, base: f32, height: f32, frequency: f32, phase: f32, color: u32, alpha: f32) {
-    unsafe {
-        let Ok(path) = p.f.d2d.CreatePathGeometry() else { return };
-        let Ok(sink) = path.Open() else { return };
-        sink.BeginFigure(Vector2 { X: 0.0, Y: h }, D2D1_FIGURE_BEGIN_FILLED);
-        for i in 0..=80 {
-            let u = i as f32 / 80.0;
-            let y = base + height * (u * frequency + phase).sin() + height * 0.35 * (u * frequency * 2.3 - phase * 1.4).sin();
-            sink.AddLine(Vector2 { X: u * w, Y: y * h });
-        }
-        sink.AddLine(Vector2 { X: w, Y: h });
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        if sink.Close().is_err() {
-            return;
-        }
-        if let Ok(brush) = p.rt.CreateSolidColorBrush(&rgba(color, alpha), None) {
-            p.rt.FillGeometry(&path, &brush, None);
-        }
-    }
-}
-
-fn waves(p: &Painter, w: f32, h: f32, t: f32) {
-    background(p, w, h, 0x0a0c20, 0x1c1640);
-    wave(p, w, h, 0.46, 0.08, 3.4, t * 0.22, 0x5c3496, 0.9);
-    wave(p, w, h, 0.59, 0.07, 4.3, 2.2 - t * 0.28, 0xaa408a, 0.9);
-    wave(p, w, h, 0.71, 0.06, 3.8, 4.1 + t * 0.34, 0xd65c5c, 0.9);
-    wave(p, w, h, 0.83, 0.05, 5.0, 1.3 - t * 0.40, 0x264a98, 0.95);
-}
-
-fn aurora(p: &Painter, w: f32, h: f32, t: f32) {
-    background(p, w, h, 0x020611, 0x0b1f2a);
-    for (x, y, color) in [(0.24, 0.40, 0x1fd6a0u32), (0.58, 0.52, 0x2aa8d8), (0.82, 0.38, 0x7b5cd6)] {
-        let drift = (t * 0.07 + x * 9.0).sin() * 0.06;
-        p.glow((x + drift) * w, y * h, h * 0.42, rgba(color, 0.22));
-    }
-    for (i, color) in [0x1fd6a0u32, 0x2aa8d8, 0x7b5cd6].into_iter().enumerate() {
-        let k = i as f32;
-        for layer in 0..6 {
-            let l = layer as f32;
-            let base = 0.34 + k * 0.11 + l * 0.022;
-            wave(p, w, h, base, 0.09, 2.6 + k * 0.7, t * (0.12 + k * 0.05) + k * 2.0 + l * 0.08, color, 0.035);
-        }
-    }
-    wave(p, w, h, 0.90, 0.035, 5.5, 1.0, 0x03080c, 1.0);
-}
-
-fn starfield(p: &Painter, w: f32, h: f32, t: f32) {
-    background(p, w, h, 0x000004, 0x0b0b22);
-    // A small fixed pseudo-random sequence keeps each star in its lane.
-    let mut seed = 0x2545_f491u32;
-    let mut random = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        (seed % 10_000) as f32 / 10_000.0
-    };
-    for _ in 0..260 {
-        let (x, y, depth) = (random(), random(), random());
-        let sx = (x + t * (0.004 + depth * 0.018)).fract() * w;
-        let twinkle = 0.75 + 0.25 * (t * 2.0 + x * 40.0).sin();
-        let color = match (y * 977.0) as u32 % 5 {
-            0 => 0xffe2c4,
-            1 => 0xbfd4ff,
-            _ => 0xeef1ff,
-        };
-        if depth > 0.93 {
-            p.glow(sx, y * h, 9.0, rgba(color, 0.30 * twinkle));
-        }
-        p.circle(sx, y * h, 0.6 + depth * 1.6, rgba(color, (0.25 + depth * 0.75) * twinkle));
-    }
-}
-
 #[cfg(test)]
 mod live {
     use super::*;
+
+    /// Runs each scene at its normal speed in a real window and reports the processor time used.
+    /// cargo test --release -- --ignored --nocapture live_scene_cost
+    #[test]
+    #[ignore]
+    fn live_scene_cost() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let used = || unsafe {
+            let mut t = [FILETIME::default(); 4];
+            let [a, b, kernel, user] = &mut t;
+            GetProcessTimes(GetCurrentProcess(), a, b, kernel, user).unwrap();
+            (kernel.dwLowDateTime as f64 + user.dwLowDateTime as f64) / 1e7
+        };
+        unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedure), lpszClassName: w!("NotchWallpaper"), ..Default::default() }) };
+        let look = |hwnd| unsafe {
+            use windows::Win32::Graphics::Gdi::*;
+            let dc = GetDC(Some(hwnd));
+            let seen: Vec<u32> = (0..4000).map(|i| GetPixel(dc, i * 613 % 1920, i * 271 % 1080).0).collect();
+            ReleaseDC(Some(hwnd), dc);
+            seen
+        };
+        let cores = std::thread::available_parallelism().unwrap().get() as f64;
+        for choice in 1..=3 {
+            let mut w = Wallpaper::new(choice, "", 1920, 1080).unwrap();
+            let (wait, began, before, mut frames) = (w.interval(), std::time::Instant::now(), used(), 0);
+            while began.elapsed().as_secs() < 8 {
+                w.frame(wait as f32 / 1000.0);
+                frames += 1;
+                let next = std::time::Duration::from_millis((frames * wait) as u64);
+                std::thread::sleep(next.saturating_sub(began.elapsed()));
+            }
+            let cost = used() - before;
+            let partial = look(w.hwnd);
+            scenes::REDRAW.store(true, Ordering::Relaxed);
+            w.frame(0.0);
+            assert_eq!(partial, look(w.hwnd), "the window must match a complete redraw");
+            println!("{}: {frames} frames, {:.2}% of the processor", NAMES[choice as usize], cost / 8.0 / cores * 100.0);
+        }
+    }
 
     /// Plays a video behind the desktop icons for some seconds and counts frames.
     /// NOTCH_VIDEO=path cargo test -- --ignored --nocapture live_video

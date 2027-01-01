@@ -30,7 +30,8 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 }
 
 enum Content {
-    Scene { target: ID2D1HwndRenderTarget, kind: u32, time: f32 },
+    /// Has its own drawing library, so the graphics device goes away together with the wallpaper.
+    Scene { target: ID2D1HwndRenderTarget, tools: Box<Factories>, kind: u32, time: f32 },
     Video(IMFMediaEngine),
 }
 
@@ -90,9 +91,9 @@ fn desktop_window(width: i32, height: i32) -> Result<HWND> {
 }
 
 impl Wallpaper {
-    pub fn new(f: &Factories, choice: u32, video: &str, width: i32, height: i32) -> Result<Wallpaper> {
+    pub fn new(choice: u32, video: &str, width: i32, height: i32) -> Result<Wallpaper> {
         let hwnd = desktop_window(width, height)?;
-        let content = Self::content(f, hwnd, choice, video, width, height);
+        let content = Self::content(hwnd, choice, video, width, height);
         match content {
             Ok(content) => Ok(Wallpaper { hwnd, content, paused: false }),
             Err(e) => {
@@ -104,11 +105,16 @@ impl Wallpaper {
         }
     }
 
-    fn content(f: &Factories, hwnd: HWND, choice: u32, video: &str, width: i32, height: i32) -> Result<Content> {
+    fn content(hwnd: HWND, choice: u32, video: &str, width: i32, height: i32) -> Result<Content> {
         unsafe {
             if choice == 4 {
                 if !std::path::Path::new(video).is_file() {
                     return Err(Error::empty());
+                }
+                // Loaded only for people who use a video.
+                static VIDEO_PARTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if !*VIDEO_PARTS.get_or_init(|| MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok()) {
+                    return Err(Error::from(E_FAIL));
                 }
                 let mut attributes = None;
                 MFCreateAttributes(&mut attributes, 3)?;
@@ -130,8 +136,9 @@ impl Wallpaper {
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let base = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
-            let target = f.d2d.CreateHwndRenderTarget(&base, &properties)?;
-            Ok(Content::Scene { target, kind: choice, time: 0.0 })
+            let tools = Box::new(Factories::new()?);
+            let target = tools.d2d.CreateHwndRenderTarget(&base, &properties)?;
+            Ok(Content::Scene { target, tools, kind: choice, time: 0.0 })
         }
     }
 
@@ -157,14 +164,14 @@ impl Wallpaper {
 
     /// Draws the next frame of a built-in scene. Videos draw themselves.
     /// Returns false when the graphics device was lost and the wallpaper must be rebuilt.
-    pub fn frame(&mut self, f: &Factories, seconds: f32) -> bool {
-        if let Content::Scene { target, kind, time } = &mut self.content {
+    pub fn frame(&mut self, seconds: f32) -> bool {
+        if let Content::Scene { target, tools, kind, time } = &mut self.content {
             *time += seconds;
             unsafe {
                 let Ok(rt) = target.cast::<ID2D1RenderTarget>() else { return true };
                 let size = rt.GetSize();
                 rt.BeginDraw();
-                let painter = Painter { rt: rt.clone(), f, opacity: 1.0.into() };
+                let painter = Painter { rt: rt.clone(), f: tools, opacity: 1.0.into() };
                 match kind {
                     1 => waves(&painter, size.width, size.height, *time),
                     2 => aurora(&painter, size.width, size.height, *time),

@@ -2,8 +2,9 @@
 use crate::clip::{self, Clips};
 use crate::clock::{Clock, Kind, PRESETS};
 use crate::draw::*;
-use crate::island::{clock_time, Hit, LEFT, OPEN_W};
+use crate::island::{clock_time, Hit, DAYS, LEFT, OPEN_W};
 use crate::mixer::Mixer;
+use crate::online::{describe, line_at, Lyrics, Online};
 use crate::shelf::Shelf;
 use std::time::Instant;
 
@@ -14,14 +15,18 @@ pub enum Page {
     Shelf,
     Sound,
     Timer,
+    Weather,
+    /// Reached from the home page rather than a tab.
+    Lyrics,
 }
 
-pub const TABS: [(Page, &str); 5] = [
+pub const TABS: [(Page, &str); 6] = [
     (Page::Home, "\u{E80F}"),
     (Page::Clipboard, "\u{E77F}"),
     (Page::Shelf, "\u{E8B7}"),
     (Page::Sound, "\u{E9E9}"),
     (Page::Timer, "\u{E916}"),
+    (Page::Weather, "\u{E706}"),
 ];
 
 /// Everything the pages show.
@@ -33,6 +38,7 @@ pub struct Extras {
     pub copied: Option<Instant>,
     pub shelf: Shelf,
     pub mixer: Mixer,
+    pub online: Online,
 }
 
 const ROWS: usize = 5;
@@ -41,6 +47,24 @@ const LIST: f32 = 43.0;
 const ACROSS: usize = 5;
 const TILE_W: f32 = 72.0;
 const TILE_H: f32 = 74.0;
+
+const LYRIC_ROWS: usize = 6;
+const LYRIC: f32 = 30.0;
+/// Where lyrics are drawn, and the middle of the line being sung.
+const WORDS: Rect = Rect::new(LEFT + 18.0, 38.0, OPEN_W - 36.0, 156.0);
+const SINGING: f32 = 110.0;
+
+/// Which line sits in the middle. It glides to each new line over a quarter of a second.
+fn lyric_place(lines: &[(f64, String)], at: f64) -> f32 {
+    match line_at(lines, at) {
+        None => 0.0,
+        Some(0) => 0.0,
+        Some(i) => {
+            let t = ((at - lines[i].0) / 0.25).clamp(0.0, 1.0) as f32;
+            i as f32 - (1.0 - t) * (1.0 - t)
+        }
+    }
+}
 
 fn row(i: usize) -> Rect {
     Rect::new(LEFT + 14.0, LIST + i as f32 * ROW, OPEN_W - 28.0, ROW - 2.0)
@@ -74,6 +98,10 @@ pub fn furthest(page: Page, x: &Extras) -> usize {
         Page::Clipboard => x.clips.items.len().saturating_sub(ROWS),
         Page::Shelf => x.shelf.items.len().div_ceil(ACROSS).saturating_sub(2),
         Page::Sound => (x.mixer.devices.len() + x.mixer.apps.len()).saturating_sub(ROWS),
+        Page::Lyrics => match &x.online.lyrics {
+            Lyrics::Plain(lines) => lines.len().saturating_sub(LYRIC_ROWS),
+            _ => 0,
+        },
         _ => 0,
     }
 }
@@ -88,6 +116,21 @@ pub fn buttons(page: Page, scroll: usize, x: &Extras, clock: &Clock) -> Vec<(Hit
     let mut v = Vec::new();
     match page {
         Page::Home => {}
+        Page::Weather => {
+            v.push((Hit::Units, chip(0.0, 40.0)));
+            v.push((Hit::Town, if x.online.town.is_some() { chip(46.0, 60.0) } else { Rect::new(LEFT + OPEN_W / 2.0 - 60.0, 146.0, 120.0, 28.0) }));
+        }
+        Page::Lyrics => {
+            if let Lyrics::Timed(lines) = &x.online.lyrics {
+                let place = lyric_place(lines, x.online.at);
+                for i in 0..lines.len() {
+                    let y = SINGING + (i as f32 - place) * LYRIC;
+                    if (y - SINGING).abs() < 70.0 {
+                        v.push((Hit::Lyric(i), Rect::new(WORDS.x, y - LYRIC / 2.0, WORDS.w, LYRIC)));
+                    }
+                }
+            }
+        }
         Page::Clipboard => {
             v.push((Hit::ClipSwitch, chip(0.0, 40.0)));
             if !x.clips.items.is_empty() {
@@ -138,12 +181,14 @@ pub fn buttons(page: Page, scroll: usize, x: &Extras, clock: &Clock) -> Vec<(Hit
     v
 }
 
-pub struct Look {
+pub struct Look<'a> {
     pub accent: u32,
     pub hover: Option<Hit>,
     pub scroll: usize,
     /// Files are being held over the island.
     pub dropping: bool,
+    pub title: &'a str,
+    pub artist: &'a str,
 }
 
 const SOFT: (u32, f32) = (0xffffff, 0.66);
@@ -183,6 +228,8 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
     };
     match page {
         Page::Home => return,
+        Page::Weather => weather(p, &x.online),
+        Page::Lyrics => lyrics(p, &x.online, look),
         Page::Clipboard => {
             heading(p, if x.copied.is_some_and(|t| t.elapsed().as_millis() < 1500) { "Copied" } else { "Clipboard" });
             if !x.clips_on {
@@ -216,6 +263,8 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
     for (hit, r) in all {
         match hit {
             Hit::ClipSwitch => pill(r, if x.clips_on { "On" } else { "Off" }, x.clips_on, hot(hit)),
+            Hit::Units => pill(r, if x.online.fahrenheit { "°F" } else { "°C" }, false, hot(hit)),
+            Hit::Town => pill(r, if x.online.town.is_some() { "Town" } else { "Choose a town" }, x.online.town.is_none(), hot(hit)),
             Hit::ClipClear | Hit::ShelfClear => pill(r, "Clear", false, hot(hit)),
             Hit::ShelfAll => pill(r, "Drag all", false, hot(hit)),
             Hit::ClipRemove(i) if hot(hit) || hot(Hit::Clip(i)) => small_cross(p, r, hot(hit)),
@@ -276,5 +325,77 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
         p.round(area, 16.0, rgba(0x000000, 0.72));
         p.outline(area, 16.0, accent);
         p.text("Drop to keep here", area, 14.0, true, white, Align::Center, TEXT, false);
+    }
+}
+
+fn weather(p: &Painter, o: &Online) {
+    let (white, soft) = (rgba(0xffffff, 1.0), rgba(SOFT.0, SOFT.1));
+    let Some(town) = &o.town else {
+        heading(p, "Weather");
+        let text = if o.trouble.is_empty() { "See the forecast for your town" } else { o.trouble };
+        p.emoji("🌤️", Rect::new(LEFT, 62.0, OPEN_W, 44.0), 32.0);
+        p.text(text, Rect::new(LEFT + 20.0, 112.0, OPEN_W - 40.0, 22.0), 12.5, false, soft, Align::Center, TEXT, false);
+        return;
+    };
+    p.text(&town.name, Rect::new(LEFT + 22.0, 14.0, 228.0, 24.0), 14.0, true, white, Align::Left, TEXT, false);
+    let Some(w) = o.current() else {
+        return empty(p, "\u{E753}", if o.trouble.is_empty() { "Getting the forecast..." } else { o.trouble });
+    };
+    let (picture, words) = describe(w.code, w.daylight);
+    p.emoji(picture, Rect::new(LEFT + 18.0, 42.0, 56.0, 52.0), 34.0);
+    p.text(&o.degrees(w.now), Rect::new(LEFT + 80.0, 42.0, 96.0, 52.0), 36.0, true, white, Align::Left, TEXT, false);
+    p.text(words, Rect::new(LEFT + 176.0, 46.0, 204.0, 22.0), 13.5, true, white, Align::Right, TEXT, false);
+    let detail = format!("Feels {}  ·  Wind {}  ·  Rain {}%", o.degrees(w.feels), o.wind(w.wind), w.rain);
+    p.text(&detail, Rect::new(LEFT + 146.0, 68.0, 234.0, 20.0), 11.5, false, soft, Align::Right, TEXT, false);
+    for (i, d) in w.days.iter().take(6).enumerate() {
+        let r = Rect::new(LEFT + 16.0 + i as f32 * 62.0, 102.0, 58.0, 88.0);
+        p.round(r, 12.0, rgba(0xffffff, if i == 0 { 0.13 } else { 0.06 }));
+        let name = if i == 0 { "Today" } else { &DAYS[d.weekday % 7][..3] };
+        p.text(name, Rect::new(r.x, r.y + 5.0, r.w, 18.0), 11.0, true, if i == 0 { white } else { soft }, Align::Center, TEXT, false);
+        p.emoji(describe(d.code, true).0, Rect::new(r.x, r.y + 23.0, r.w, 28.0), 19.0);
+        p.text(&o.degrees(d.high), Rect::new(r.x, r.y + 50.0, r.w, 18.0), 12.5, true, white, Align::Center, TEXT, false);
+        p.text(&o.degrees(d.low), Rect::new(r.x, r.y + 66.0, r.w, 16.0), 11.0, false, soft, Align::Center, TEXT, false);
+    }
+}
+
+fn lyrics(p: &Painter, o: &Online, look: &Look) {
+    let (white, soft) = (rgba(0xffffff, 1.0), rgba(SOFT.0, SOFT.1));
+    let song = if look.artist.is_empty() { look.title.to_string() } else { format!("{}  ·  {}", look.title, look.artist) };
+    p.text(&song, Rect::new(LEFT + 40.0, 13.0, OPEN_W - 80.0, 20.0), 11.5, true, soft, Align::Center, TEXT, false);
+    let note = "\u{E8D6}";
+    match &o.lyrics {
+        Lyrics::Nothing if look.title.is_empty() => empty(p, note, "Play a song to see its lyrics"),
+        Lyrics::Nothing | Lyrics::Looking => empty(p, note, "Looking for lyrics..."),
+        Lyrics::Missing => empty(p, note, "No lyrics found for this one"),
+        Lyrics::Instrumental => empty(p, note, "This one is instrumental"),
+        Lyrics::Offline => empty(p, note, "Could not reach the lyrics service"),
+        Lyrics::Plain(lines) => {
+            for (slot, line) in lines.iter().skip(look.scroll).take(LYRIC_ROWS).enumerate() {
+                p.text(line, Rect::new(WORDS.x, WORDS.y + slot as f32 * 26.0, WORDS.w, 26.0), 13.0, false, white, Align::Center, TEXT, false);
+            }
+            let furthest = lines.len().saturating_sub(LYRIC_ROWS);
+            scrollbar(p, look, furthest);
+        }
+        Lyrics::Timed(lines) => {
+            let (place, singing) = (lyric_place(lines, o.at), line_at(lines, o.at));
+            p.clip(WORDS);
+            for (i, (start, line)) in lines.iter().enumerate() {
+                let away = (i as f32 - place).abs();
+                if away > 3.2 {
+                    continue;
+                }
+                let r = Rect::new(WORDS.x, SINGING + (i as f32 - place) * LYRIC - LYRIC / 2.0, WORDS.w, LYRIC);
+                let strength = if look.hover == Some(Hit::Lyric(i)) { 0.95 } else { (0.62 - away * 0.17).max(0.1) };
+                if singing != Some(i) {
+                    p.text(line, r, 13.0, false, rgba(0xffffff, strength), Align::Center, TEXT, false);
+                } else if p.measure(line, 17.0, true) <= r.w {
+                    p.text(line, r, 17.0, true, white, Align::Center, TEXT, false);
+                } else {
+                    // Too long for the island: it slides along while it is sung.
+                    p.marquee(line, r, 15.0, true, white, (o.at - start) as f32);
+                }
+            }
+            p.unclip();
+        }
     }
 }

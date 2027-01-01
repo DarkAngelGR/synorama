@@ -1,4 +1,5 @@
-//! Notch: island, desktop widgets and live wallpaper. No network, no admin, no injection.
+//! Notch: island, desktop widgets and live wallpaper. No admin, no injection.
+//! Only online.rs uses the network, for the weather and lyrics.
 #![windows_subsystem = "windows"]
 
 mod audio;
@@ -9,10 +10,12 @@ mod draw;
 mod island;
 mod mixer;
 mod notes;
+mod online;
 mod pages;
 mod power;
 mod shelf;
 mod system;
+mod town;
 mod wallpaper;
 mod widgets;
 
@@ -29,7 +32,6 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
-use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::*;
@@ -45,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_NOTES_SAVED: u32 = WM_APP + 2;
 const WM_MIXER: u32 = WM_APP + 3;
+const WM_ONLINE: u32 = WM_APP + 4;
 const WM_MOUSE_LEFT: u32 = 0x02A3; // WM_MOUSELEAVE
 
 const TICK: usize = 1; // 500 ms: refresh information
@@ -54,6 +57,7 @@ const CLOSE: usize = 4; // delayed island close
 const DANCE: usize = 5; // moving parts of the island
 const OPEN: usize = 6; // short hover pause before opening
 const CLIP: usize = 8; // read the clipboard, again if it was busy
+const REST: usize = 9; // a game has been up for a while
 const LAYOUT: usize = 7; // apply a screen change once things are quiet
 
 const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
@@ -80,6 +84,7 @@ enum After {
     Nothing,
     Copy(String),
     DragOut(Vec<std::path::PathBuf>),
+    AskTown,
 }
 
 struct App {
@@ -99,6 +104,10 @@ struct App {
     ticks: u32,
     /// A game or full-screen video is up (or game mode is on): stay out of the way.
     quiet: bool,
+    /// Something really covers the screen, whatever game mode says.
+    full: bool,
+    /// The wallpaper has been let go until then.
+    resting: bool,
     /// The screen is locked, off or the PC is going to sleep.
     asleep: [bool; 3],
     covered: bool,
@@ -132,6 +141,7 @@ impl App {
     fn paint_island(&mut self) {
         let time = now();
         let seconds = self.started.elapsed().as_secs_f32();
+        self.extras.online.at = self.media.position();
         let (island, media, extras, stats) = (&self.island, &self.media, &self.extras, &self.stats);
         self.island_surface.paint(&self.f, |p| island.draw(p, media, extras, stats, &time, seconds));
         self.island_surface.present(self.island_hwnd);
@@ -203,6 +213,22 @@ impl App {
                 let _ = ShowWindow(self.island_hwnd, if quiet { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
         }
+        // Behind a game the wallpaper cannot be seen, so give its graphics memory back.
+        // The wait keeps quick trips to the desktop smooth.
+        if full != self.full {
+            self.full = full;
+            unsafe {
+                if full {
+                    SetTimer(Some(self.main), REST, 10_000, None);
+                } else {
+                    let _ = KillTimer(Some(self.main), REST);
+                }
+            }
+            if !full && self.resting {
+                self.resting = false;
+                self.set_wallpaper(self.config.wallpaper);
+            }
+        }
         audio::listen(!quiet && !self.sleeping() && self.media.playing);
         self.sync_timers();
     }
@@ -224,6 +250,11 @@ impl App {
             self.stats.refresh();
             if self.island.open && self.island.page == Page::Sound {
                 self.extras.mixer.refresh();
+            }
+            self.extras.online.keep_fresh();
+            self.show_outside();
+            if self.island.open && self.island.page == Page::Lyrics {
+                self.extras.online.want_lyrics(&self.media.title, &self.media.artist, self.media.length);
             }
             // Checked even with messages off, so turning them on does not report old news.
             if let Some(notice) = self.battery.check(power::read()).filter(|_| self.config.alerts) {
@@ -261,9 +292,9 @@ impl App {
                 }
             }
         } else {
-            match Wallpaper::new(&self.f, choice, &self.config.video, self.screen.0, self.screen.1) {
+            match Wallpaper::new(choice, &self.config.video, self.screen.0, self.screen.1) {
                 Ok(mut w) => {
-                    w.frame(&self.f, 0.0);
+                    w.frame(0.0);
                     w.set_paused(self.covered);
                     self.wallpaper = Some(w);
                 }
@@ -421,7 +452,23 @@ impl App {
         if page == Page::Sound {
             self.extras.mixer.refresh();
         }
+        if page == Page::Lyrics {
+            self.extras.online.retry_lyrics();
+            self.extras.online.want_lyrics(&self.media.title, &self.media.artist, self.media.length);
+        }
         self.animate();
+    }
+
+    /// Puts the temperature on the closed island.
+    fn show_outside(&mut self) {
+        let online = &self.extras.online;
+        self.island.outside = online.current().map(|w| (online::describe(w.code, w.daylight).0, online.degrees(w.now)));
+    }
+
+    fn save_town(&mut self) {
+        let town = self.extras.online.town.as_ref();
+        self.config.town = town.map(|t| format!("{}|{:.2}|{:.2}", t.name, t.latitude, t.longitude)).unwrap_or_default();
+        self.config.save();
     }
 
     fn set_app_level(&mut self, name: &str, x: f32) {
@@ -482,6 +529,20 @@ impl App {
                 self.island.clock.toggle(now);
             }
             Reset => self.island.clock.reset(),
+            Units => {
+                self.config.fahrenheit = !self.config.fahrenheit;
+                self.extras.online.fahrenheit = self.config.fahrenheit;
+                self.config.save();
+                self.show_outside();
+            }
+            Town => return After::AskTown,
+            Lyric(i) => {
+                if let online::Lyrics::Timed(lines) = &self.extras.online.lyrics {
+                    if let Some((start, _)) = lines.get(i).filter(|_| self.media.length > 0.0) {
+                        self.media.seek((start / self.media.length) as f32);
+                    }
+                }
+            }
         }
         // The list may have become shorter.
         self.island.scroll = self.island.scroll.min(pages::furthest(self.island.page, &self.extras));
@@ -534,7 +595,9 @@ impl App {
         }
         if !self.island.open {
             self.island.open = true;
-            self.island.show_page(Page::Home);
+            // Lyrics stay up if that was the last thing shown.
+            let lyrics = self.island.page == Page::Lyrics && self.media.has_song();
+            self.show_page(if lyrics { Page::Lyrics } else { Page::Home });
             self.island.alarm = false;
             self.island.volume_until = None;
             self.media.refresh(&self.f);
@@ -559,10 +622,29 @@ fn point(lparam: LPARAM, scale: f32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
+/// Called by the town window when Enter is pressed.
+pub fn town_typed(name: &str) {
+    with_app(|a| {
+        a.extras.online.set_town(name);
+        if name.trim().is_empty() {
+            a.save_town();
+        }
+        a.show_outside();
+        a.animate();
+        a.paint_island();
+    });
+}
+
+fn ask_town() {
+    let now = with_app(|a| a.extras.online.town.as_ref().map(|t| t.name.clone())).flatten();
+    town::open(&now.unwrap_or_default());
+}
+
 /// Does the part of a click or drag that must happen while the app is free.
 fn finish(hwnd: HWND, after: After) {
     match after {
         After::Nothing => {}
+        After::AskTown => ask_town(),
         After::Copy(text) => {
             if let Some(main) = with_app(|a| a.main) {
                 if !clip::write(main, &text) {
@@ -887,6 +969,8 @@ fn menu(main: HWND) {
         add(root, 302, "Game mode (hide island, pause wallpaper)", c.game_mode);
         add(root, 303, "Clipboard history", c.clipboard);
         add(root, 304, "Battery and headphone messages", c.alerts);
+        add(root, 306, "Lyrics (looked up online)", c.lyrics);
+        add(root, 305, if c.town.is_empty() { "Weather..." } else { "Weather town..." }, !c.town.is_empty());
         add(root, 300, "Start with Windows", starts_with_windows());
         add(root, 301, "Quit Notch", false);
         let mut cursor = POINT::default();
@@ -960,6 +1044,17 @@ fn menu(main: HWND) {
                 a.paint_island();
             });
         }
+        305 => ask_town(),
+        306 => {
+            with_app(|a| {
+                a.config.lyrics = !a.config.lyrics;
+                a.extras.online.lyrics_on = a.config.lyrics;
+                a.config.save();
+                if a.island.page == Page::Lyrics {
+                    a.island.show_page(Page::Home);
+                }
+            });
+        }
         304 => {
             with_app(|a| {
                 a.config.alerts = !a.config.alerts;
@@ -996,6 +1091,20 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                 }
                 a.island.scroll = a.island.scroll.min(pages::furthest(a.island.page, &a.extras));
+                a.animate();
+                a.paint_island();
+            });
+        }
+        WM_ONLINE => {
+            with_app(|a| {
+                if a.extras.online.collect() {
+                    a.save_town();
+                }
+                // Say so if a typed town could not be found and the page is not open to show it.
+                if !a.extras.online.trouble.is_empty() && a.extras.online.town.is_none() && !a.island.open {
+                    a.balloon(a.extras.online.trouble);
+                }
+                a.show_outside();
                 a.animate();
                 a.paint_island();
             });
@@ -1043,9 +1152,19 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.paint_island();
                 }
                 DANCE => a.paint_island(),
+                REST => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), REST);
+                    }
+                    if a.full && a.wallpaper.is_some() {
+                        a.wallpaper = None;
+                        a.resting = true;
+                        a.sync_timers();
+                    }
+                }
                 FRAME => {
                     let step = if a.config.low_fps { 0.066 } else { 0.033 };
-                    if a.wallpaper.as_mut().is_some_and(|w| !w.frame(&a.f, step)) {
+                    if a.wallpaper.as_mut().is_some_and(|w| !w.frame(step)) {
                         a.wallpaper = None;
                         a.set_wallpaper(a.config.wallpaper);
                     }
@@ -1195,7 +1314,30 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     shot("island-closed", &mut island, &extras)?;
     island.open = true;
     shot("island-open", &mut island, &extras)?;
+    extras.online.lyrics_on = true;
+    shot("page-no-town", { island.show_page(Page::Weather); &mut island }, &extras)?;
+    extras.online.town = Some(online::Town { name: "Paris, France".into(), ..Default::default() });
+    let day = |weekday, code, high, low| online::Day { weekday, code, high, low };
+    extras.online.weather = Some(online::Weather {
+        now: 10.8,
+        feels: 5.6,
+        wind: 24.6,
+        code: 61,
+        daylight: true,
+        rain: 100.0,
+        days: vec![day(5, 80, 10.8, 4.6), day(6, 3, 7.1, 2.9), day(0, 0, 5.3, 0.8), day(1, 71, 1.0, -4.0), day(2, 2, 6.7, 0.6), day(3, 95, 12.6, 6.7)],
+    });
+    extras.online.at = 12.0;
+    extras.online.lyrics = online::Lyrics::Timed(
+        ["First made up line", "Another line goes by", "This is the one being sung", "And here is what comes next", "A much longer line that does not fit across the whole island at once", "Nearly the end"]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i as f64 * 5.0, l.to_string()))
+            .collect(),
+    );
     for (name, page, hover) in [
+        ("page-weather", Page::Weather, None),
+        ("page-lyrics", Page::Lyrics, None),
         ("page-clipboard", Page::Clipboard, Some(island::Hit::Clip(1))),
         ("page-shelf", Page::Shelf, Some(island::Hit::Shelf(1))),
         ("page-sound", Page::Sound, None),
@@ -1248,7 +1390,6 @@ fn run() -> Result<()> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
-        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         audio::start();
 
         register(w!("NotchMain"), Some(main_proc));
@@ -1256,6 +1397,7 @@ fn run() -> Result<()> {
         register(w!("NotchWidget"), Some(widget_proc));
         register(w!("NotchWallpaper"), Some(plain_proc));
         notes::register();
+        town::register();
 
         let scale = GetDpiForSystem() as f32 / 96.0;
         let screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
@@ -1326,7 +1468,13 @@ fn run() -> Result<()> {
         }
         let _ = AddClipboardFormatListener(main);
 
-        let extras = Extras { clips_on: config.clipboard, shelf: shelf::Shelf::load(&f), mixer: mixer::Mixer::start(main, WM_MIXER), ..Default::default() };
+        let mut parts = config.town.split('|');
+        let town = match (parts.next(), parts.next().and_then(|v| v.parse().ok()), parts.next().and_then(|v| v.parse().ok())) {
+            (Some(name), Some(latitude), Some(longitude)) => Some(online::Town { name: name.into(), latitude, longitude }),
+            _ => None,
+        };
+        let online = online::Online::start(main, WM_ONLINE, town, config.fahrenheit, config.lyrics);
+        let extras = Extras { online, clips_on: config.clipboard, shelf: shelf::Shelf::load(&f), mixer: mixer::Mixer::start(main, WM_MIXER), ..Default::default() };
         let media = Media::new();
         let mut stats = Stats::default();
         stats.refresh();
@@ -1346,6 +1494,8 @@ fn run() -> Result<()> {
             notes: config::load_notes(),
             ticks: 0,
             quiet: false,
+            full: false,
+            resting: false,
             asleep: [false; 3],
             covered: false,
             tracking: false,
@@ -1376,13 +1526,14 @@ fn run() -> Result<()> {
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
+            if !town::handles(&message) {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
 
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray);
         APP.set(None); // removes the wallpaper window
-        let _ = MFShutdown();
     }
     Ok(())
 }

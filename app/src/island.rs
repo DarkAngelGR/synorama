@@ -41,6 +41,9 @@ pub enum Hit {
     Preset(usize),
     StartPause,
     Reset,
+    Units,
+    Town,
+    Lyric(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -71,6 +74,8 @@ pub struct Island {
     pub clock: Clock,
     /// The countdown has finished and not been looked at yet.
     pub alarm: bool,
+    /// Picture and temperature for the closed island.
+    pub outside: Option<(&'static str, String)>,
 }
 
 pub const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -112,6 +117,7 @@ impl Island {
             notice: None,
             clock: Clock::new(),
             alarm: false,
+            outside: None,
         }
     }
 
@@ -169,7 +175,7 @@ impl Island {
             Mode::Alarm => (200.0, 34.0),
             Mode::Playing => (if self.clock.pill(Instant::now()).is_some() { 304.0 } else { 268.0 }, 34.0),
             Mode::Timer => (156.0, 30.0),
-            Mode::Idle => (104.0, 30.0),
+            Mode::Idle => (if self.outside.is_some() { 148.0 } else { 104.0 }, 30.0),
         }
     }
 
@@ -206,7 +212,7 @@ impl Island {
         }
         let footer = TOP + self.target(media).1 - 33.0;
         let mut v: Vec<(Hit, Rect)> =
-            (0..TABS.len()).map(|i| (Hit::Tab(TABS[i].0), Rect::new(WIDTH / 2.0 - 83.0 + i as f32 * 30.0, footer, 30.0, 26.0))).collect();
+            (0..TABS.len()).map(|i| (Hit::Tab(TABS[i].0), Rect::new(LEFT + 105.0 + i as f32 * 27.0, footer, 27.0, 26.0))).collect();
         if self.page != Page::Home {
             v.extend(pages::buttons(self.page, self.scroll, extras, &self.clock));
             return v;
@@ -216,6 +222,9 @@ impl Island {
             v.push((Hit::Previous, Rect::new(middle - 74.0, 122.0, 36.0, 36.0)));
             v.push((Hit::Play, Rect::new(middle - 20.0, 120.0, 40.0, 40.0)));
             v.push((Hit::Next, Rect::new(middle + 38.0, 122.0, 36.0, 36.0)));
+            if extras.online.lyrics_on {
+                v.push((Hit::Tab(Page::Lyrics), Rect::new(LEFT + OPEN_W - 54.0, 122.0, 36.0, 36.0)));
+            }
             if media.length > 0.0 {
                 v.push((Hit::Seek, seek_bar()));
             }
@@ -301,7 +310,14 @@ impl Island {
                 let left = clock_time(left);
                 p.text(&left, Rect::new(body.x + body.w - 76.0, body.y, 60.0, body.h), 13.5, true, if going { rgba(ORANGE, 1.0) } else { grey }, Align::Right, TEXT, false);
             }
-            Mode::Idle => p.text(&time, body, 13.5, true, white, Align::Center, TEXT, false),
+            Mode::Idle => match &self.outside {
+                Some((picture, degrees)) => {
+                    p.text(&time, Rect::new(body.x + 16.0, body.y, 50.0, body.h), 13.5, true, white, Align::Left, TEXT, false);
+                    p.emoji(picture, Rect::new(body.x + 72.0, body.y, 26.0, body.h), 13.0);
+                    p.text(degrees, Rect::new(body.x + 96.0, body.y, 38.0, body.h), 13.0, true, soft, Align::Right, TEXT, false);
+                }
+                None => p.text(&time, body, 13.5, true, white, Align::Center, TEXT, false),
+            },
         }
         p.opacity.set(1.0);
         p.unclip();
@@ -315,7 +331,7 @@ impl Island {
         let weekday = DAYS[now.wDayOfWeek as usize % 7];
         let month = MONTHS[(now.wMonth as usize + 11) % 12];
         if self.page != Page::Home {
-            let look = Look { accent: media.accent(), hover: self.hover, scroll: self.scroll, dropping: self.dropping };
+            let look = Look { accent: media.accent(), hover: self.hover, scroll: self.scroll, dropping: self.dropping, title: &media.title, artist: &media.artist };
             pages::draw(p, self.page, extras, &self.clock, &look);
         } else if media.has_song() {
             p.art(media.art.as_ref(), Rect::new(LEFT + 20.0, 20.0, 66.0, 66.0), 14.0);
@@ -345,14 +361,20 @@ impl Island {
             let hovered = self.hover == Some(hit);
             match hit {
                 Hit::Seek => {}
+                Hit::Tab(Page::Lyrics) => {
+                    if hovered {
+                        p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0, rgba(0xffffff, 0.16));
+                    }
+                    p.text("\u{E8BD}", r, 15.0, false, white, Align::Center, ICONS, false);
+                }
                 Hit::Tab(page) => {
-                    let (on, icon) = (self.page == page, TABS.iter().find(|t| t.0 == page).map_or("", |t| t.1));
+                    let (on, icon) = (self.page == page || (page == Page::Home && self.page == Page::Lyrics), TABS.iter().find(|t| t.0 == page).map_or("", |t| t.1));
                     if on || hovered {
-                        p.round(Rect::new(r.x + 1.0, r.y + 1.0, 28.0, 24.0), 9.0, rgba(0xffffff, if on { 0.2 } else { 0.1 }));
+                        p.round(Rect::new(r.x, r.y + 1.0, 27.0, 24.0), 9.0, rgba(0xffffff, if on { 0.2 } else { 0.1 }));
                     }
                     // A dot on the timer tab while something is running.
                     if page == Page::Timer && self.clock.pill(Instant::now()).is_some() {
-                        p.circle(r.x + 24.0, r.y + 6.0, 2.5, rgba(ORANGE, 1.0));
+                        p.circle(r.x + 22.0, r.y + 6.0, 2.5, rgba(ORANGE, 1.0));
                     }
                     p.text(icon, r, 13.0, false, if on { white } else { soft }, Align::Center, ICONS, false);
                 }

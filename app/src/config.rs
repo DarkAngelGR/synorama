@@ -16,6 +16,10 @@ pub struct Config {
     pub clipboard: bool,
     /// Battery and headphone messages on the island.
     pub alerts: bool,
+    pub lyrics: bool,
+    pub fahrenheit: bool,
+    /// Name, latitude and longitude, or empty for no weather.
+    pub town: String,
 }
 
 pub fn folder() -> PathBuf {
@@ -44,6 +48,9 @@ impl Config {
             low_fps: false,
             clipboard: true,
             alerts: true,
+            lyrics: true,
+            fahrenheit: uses_fahrenheit(),
+            town: String::new(),
         };
         let text = fs::read_to_string(folder().join("config.ini")).unwrap_or_default();
         for line in text.lines() {
@@ -56,6 +63,9 @@ impl Config {
                 "low_fps" => c.low_fps = value == "1",
                 "clipboard" => c.clipboard = value == "1",
                 "alerts" => c.alerts = value == "1",
+                "lyrics" => c.lyrics = value == "1",
+                "fahrenheit" => c.fahrenheit = value == "1",
+                "town" => c.town = value.to_string(),
                 _ => {
                     for i in 0..WIDGETS {
                         if key == format!("on{i}") {
@@ -77,8 +87,8 @@ impl Config {
 
     pub fn save(&self) {
         let mut out = format!(
-            "wallpaper={}\nvideo={}\nlocked={}\ngame_mode={}\nlow_fps={}\nclipboard={}\nalerts={}\n",
-            self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8, self.clipboard as u8, self.alerts as u8
+            "wallpaper={}\nvideo={}\nlocked={}\ngame_mode={}\nlow_fps={}\nclipboard={}\nalerts={}\nlyrics={}\nfahrenheit={}\ntown={}\n",
+            self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8, self.clipboard as u8, self.alerts as u8, self.lyrics as u8, self.fahrenheit as u8, self.town
         );
         for i in 0..WIDGETS {
             out += &format!("on{i}={}\n", self.widget_on[i] as u8);
@@ -95,6 +105,14 @@ fn replace(name: &str, text: &str) -> std::io::Result<()> {
     let temporary = folder().join(format!("{name}.tmp"));
     fs::write(&temporary, text)?;
     fs::rename(temporary, folder().join(name))
+}
+
+/// The same choice as the rest of Windows.
+fn uses_fahrenheit() -> bool {
+    use windows::Win32::Globalization::*;
+    let mut text = [0u16; 4];
+    // 0x0D = LOCALE_IMEASURE: "1" means US units.
+    unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), 0x0D, Some(&mut text)) > 0 && text[0] == b'1' as u16 }
 }
 
 pub fn load_notes() -> String {

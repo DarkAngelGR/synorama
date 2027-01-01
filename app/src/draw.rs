@@ -158,8 +158,16 @@ impl Painter<'_> {
         }
     }
 
+    /// A colour picture character, centred.
+    pub fn emoji(&self, s: &str, r: Rect, size: f32) {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        if let (Some(format), Some(brush)) = (self.format(size, false, Align::Center, "Segoe UI Emoji", false), self.brush(rgba(0xffffff, 1.0))) {
+            unsafe { self.rt.DrawText(&wide, &format, &r.d2d(), &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL) };
+        }
+    }
+
     /// Width of one line of text.
-    fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
+    pub fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
         let wide: Vec<u16> = s.encode_utf16().collect();
         let Some(format) = self.format(size, bold, Align::Left, TEXT, false) else { return 0.0 };
         unsafe {
@@ -368,7 +376,9 @@ impl Surface {
             let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let old = SelectObject(dc, bitmap.into());
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                // These pictures are small. Drawing them on the processor avoids loading the whole
+                // graphics driver, and copying every frame back from the graphics card.
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                 dpiX: 96.0 * scale,
                 dpiY: 96.0 * scale,

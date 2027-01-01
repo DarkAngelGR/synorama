@@ -9,7 +9,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const NAMES: [&str; 5] = ["Off", "Waves", "Aurora", "Starfield", "My video"];
+pub const NAMES: [&str; 6] = ["Off", "Waves", "Aurora", "Starfield", "My video", "Wallpaper Engine"];
 
 /// Set when a video cannot be played, so the app can say so.
 pub static VIDEO_FAILED: AtomicBool = AtomicBool::new(false);

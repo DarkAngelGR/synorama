@@ -9,6 +9,10 @@ Native Rust was chosen.
 - Island: clock, current song with controls, volume, CPU and memory. Hides during full screen.
 - Widgets: clock and calendar, now playing, system, quick notes. Draggable, each can be turned off.
 - Live wallpapers: built-in animations plus the user's own video. Paused when covered or full screen.
+- Wallpaper Engine: lists the installed wallpapers from Steam's folders. Videos are played by Notch itself; the rest
+  are handed to Wallpaper Engine with its documented `-control` commands. Notch's own wallpaper is off meanwhile.
+- Taskbar page: position, alignment, icon size, grouping, search, clock seconds, task view, End task, auto-hide and
+  see-through. Uses Windows' own settings only. What was there before is remembered, and Undo puts it back.
 - Settings window (from the tray menu, or by starting Notch again).
 - Media page: downloads, requests and upcoming releases from Radarr and Sonarr.
 - Two shortcuts: open the island, open clipboard history and paste from it. Registered with Windows, never
@@ -20,6 +24,6 @@ and sent only to the typed address, redirects are never followed), no admin righ
 
 **Layout:** `app/src` - `main.rs` (windows, tray, timers), `draw.rs` (Direct2D), `system.rs`
 (volume, stats, media, full screen), `island.rs`, `widgets.rs`, `wallpaper.rs`, `config.rs`,
-`keys.rs` (shortcuts), `settings.rs`, `pages.rs` (the island's extra pages).
+`engine.rs` (Wallpaper Engine), `taskbar.rs`, `keys.rs` (shortcuts), `settings.rs`, `pages.rs` (the island's extra pages).
 
 **History:** this folder is a git repository. Personal files and builds are ignored.

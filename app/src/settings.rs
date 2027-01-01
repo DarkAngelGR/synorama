@@ -1,8 +1,10 @@
 //! The settings window.
 use crate::config::Config;
 use crate::draw::*;
+use crate::engine::{self, Browser};
 use crate::keys::{self, Key};
 use crate::library::{self, Library, Link};
+use crate::taskbar;
 use crate::{with_app, App, WM_MOUSE_LEFT};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -14,13 +16,20 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const MARGIN: f32 = 14.0;
 pub const W: f32 = 640.0;
 pub const H: f32 = 440.0;
-pub const MEDIA: usize = 5;
-pub const SECTIONS: [(&str, &str); 6] = [("General", "\u{E713}"), ("Wallpaper", "\u{E771}"), ("Widgets", "\u{ECAA}"), ("Shortcuts", "\u{E765}"), ("Online", "\u{E774}"), ("Movies and TV", "\u{E8B2}")];
+const WALLPAPER: usize = 1;
+const TASKBAR: usize = 3;
+pub const SHORTCUTS: usize = 4;
+pub const MEDIA: usize = 6;
+pub const SECTIONS: [(&str, &str); 7] = [("General", "\u{E713}"), ("Wallpaper", "\u{E771}"), ("Widgets", "\u{ECAA}"), ("Taskbar", "\u{E90E}"), ("Shortcuts", "\u{E765}"), ("Online", "\u{E774}"), ("Movies and TV", "\u{E8B2}")];
 const X: f32 = 192.0;
 const INNER: f32 = W - X - 20.0;
 const ROW: f32 = 50.0;
 const TOP: f32 = 62.0;
 const TILE: (f32, f32) = (136.0, 76.0);
+/// Wallpaper Engine's wallpapers.
+const SMALL: (f32, f32) = (98.0, 74.0);
+const ACROSS: usize = 4;
+const DOWN: usize = 3;
 
 /// Numbers shared with the tray menu.
 pub mod id {
@@ -44,11 +53,19 @@ pub mod id {
     pub const QUALITY: usize = 322;
     pub const EPISODES: usize = 324;
     pub const READY: usize = 325;
+    pub const ENGINE: usize = 105;
+    pub const ENGINE_OPEN: usize = 112;
+    pub const TASKBAR: usize = 400;
+    pub const HIDE: usize = 410;
+    pub const FADE: usize = 411;
+    pub const UNDO: usize = 412;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
     Close,
+    Back,
+    Project(usize),
     Section(usize),
     Command(usize),
     Key(usize),
@@ -58,12 +75,14 @@ enum Kind {
     Switch(bool),
     Button(String),
     Tile(u32, bool),
+    /// One of Wallpaper Engine's. True if it is showing.
+    Small(bool),
 }
 
 struct Item {
     hit: Hit,
     area: Rect,
-    label: &'static str,
+    label: String,
     note: String,
     kind: Kind,
 }
@@ -80,6 +99,8 @@ pub struct View {
     pub problem: &'static str,
     /// Small pictures of the built-in wallpapers.
     pub stills: Vec<Option<IWICBitmapSource>>,
+    /// Open while choosing one of Wallpaper Engine's wallpapers.
+    pub browser: Option<Browser>,
 }
 
 pub struct Facts<'a> {
@@ -103,6 +124,7 @@ fn row(i: usize) -> Rect {
 
 fn items(view: &View, facts: &Facts) -> Vec<Item> {
     let c = facts.config;
+    let browser = view.browser.as_ref().filter(|_| view.section == WALLPAPER);
     let mut rows = Vec::new();
     let mut add = |hit: Hit, label: &'static str, note: &str, kind: Kind| rows.push((hit, label, note.to_string(), kind));
     let switch = Kind::Switch;
@@ -114,7 +136,8 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             add(Hit::Command(id::ALERTS), "Battery and headphone messages", "Shown on the island for a moment", switch(c.alerts));
             add(Hit::Command(id::CLIPBOARD), "Clipboard history", "Kept in memory only. Turning it off forgets it all", switch(c.clipboard));
         }
-        1 => {
+        WALLPAPER if browser.is_some() => {}
+        WALLPAPER => {
             let name = std::path::Path::new(&c.video).file_name().map_or("No video chosen yet".into(), |n| n.to_string_lossy());
             add(Hit::Command(id::VIDEO), "Video file", &name, button("Choose..."));
             add(Hit::Command(id::LOW_FPS), "Lower frame rate", "Half as many frames, for less processor use", switch(c.low_fps));
@@ -126,7 +149,16 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             add(Hit::Command(id::LOCK), "Lock positions", "Widgets can no longer be dragged", switch(c.locked));
             add(Hit::Command(id::RESET), "Starting positions", "Puts every widget back", button("Reset"));
         }
-        3 => {
+        TASKBAR => {
+            for (i, s) in taskbar::SETTINGS.iter().enumerate() {
+                let kind = if s.options.is_empty() { switch(taskbar::get(i) == 1) } else { button(taskbar::option_name(i)) };
+                add(Hit::Command(id::TASKBAR + i), s.label, "", kind);
+            }
+            add(Hit::Command(id::FADE), "See-through", "", button(taskbar::FADES[c.fade.min(3)].0));
+            add(Hit::Command(id::HIDE), "Hide when unused", "", switch(taskbar::hides()));
+            add(Hit::Command(id::UNDO), "All changes", "", button("Undo"));
+        }
+        SHORTCUTS => {
             add(Hit::Command(id::SHORTCUTS), "Keyboard shortcuts", "Always off in games and full screen", switch(c.shortcuts));
             for (i, label) in ["Open the island", "Open clipboard history"].into_iter().enumerate() {
                 let waiting = view.capturing == Some(i);
@@ -164,22 +196,61 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             add(Hit::Command(id::UNITS), "Temperature", "", button(if c.fahrenheit { "°F" } else { "°C" }));
         }
     }
-    let mut out = vec![Item { hit: Hit::Close, area: Rect::new(W - 46.0, 14.0, 32.0, 32.0), label: "", note: String::new(), kind: Kind::Switch(false) }];
+    let mut out = vec![Item { hit: Hit::Close, area: Rect::new(W - 46.0, 14.0, 32.0, 32.0), label: String::new(), note: String::new(), kind: Kind::Switch(false) }];
     for i in 0..SECTIONS.len() {
-        out.push(Item { hit: Hit::Section(i), area: Rect::new(12.0, TOP + i as f32 * 40.0, 156.0, 36.0), label: SECTIONS[i].0, note: String::new(), kind: Kind::Switch(false) });
+        out.push(Item { hit: Hit::Section(i), area: Rect::new(12.0, TOP + i as f32 * 40.0, 156.0, 36.0), label: SECTIONS[i].0.into(), note: String::new(), kind: Kind::Switch(false) });
+    }
+    if let Some(b) = browser {
+        out.push(Item { hit: Hit::Back, area: Rect::new(X - 4.0, 14.0, 32.0, 32.0), label: String::new(), note: String::new(), kind: Kind::Switch(false) });
+        for (i, project) in b.projects.iter().flatten().enumerate().skip(b.scroll * ACROSS).take(ACROSS * DOWN) {
+            let at = i - b.scroll * ACROSS;
+            let area = Rect::new(X + (at % ACROSS) as f32 * (INNER - SMALL.0) / (ACROSS - 1) as f32, TOP + (at / ACROSS) as f32 * 102.0, SMALL.0, SMALL.1);
+            let on = match c.wallpaper {
+                4 => project.path.as_os_str() == c.video.as_str(),
+                5 => project.path.as_os_str() == c.engine.as_str(),
+                _ => false,
+            };
+            out.push(Item { hit: Hit::Project(i), area, label: project.title.clone(), note: String::new(), kind: Kind::Small(on) });
+        }
+        let note = if !view.problem.is_empty() {
+            view.problem
+        } else if b.missing {
+            "Not found on this PC. It is sold on Steam"
+        } else if !b.ready {
+            "Open it once to finish setting it up"
+        } else {
+            "Scenes need it running. Videos play without it"
+        };
+        out.push(Item { hit: Hit::Command(id::ENGINE_OPEN), area: Rect::new(X, 376.0, INNER, ROW), label: "Wallpaper Engine".into(), note: note.into(), kind: button(if b.missing { "Steam..." } else { "Open..." }) });
+        return out;
+    }
+    if view.section == TASKBAR {
+        // Two columns: what has a choice on the left, switches on the right.
+        let w = (INNER - 8.0) / 2.0;
+        let (mut left, mut right) = (0, 0);
+        for (hit, label, note, kind) in rows {
+            if hit == Hit::Command(id::TASKBAR) && !taskbar::can_move() {
+                continue;
+            }
+            let side = matches!(kind, Kind::Switch(_)) || hit == Hit::Command(id::UNDO);
+            let n = if side { &mut right } else { &mut left };
+            out.push(Item { hit, area: Rect::new(if side { X + w + 8.0 } else { X }, TOP + *n as f32 * 50.0, w, 44.0), label: label.into(), note, kind });
+            *n += 1;
+        }
+        return out;
     }
     let mut down = 0.0;
-    if view.section == 1 {
+    if view.section == WALLPAPER {
         for (i, label) in crate::wallpaper::NAMES.iter().enumerate() {
             let across = (INNER - 3.0 * TILE.0) / 2.0 + TILE.0;
             let area = Rect::new(X + (i % 3) as f32 * across, TOP + (i / 3) as f32 * 108.0, TILE.0, TILE.1);
-            out.push(Item { hit: Hit::Command(id::WALLPAPER + i), area, label, note: String::new(), kind: Kind::Tile(i as u32, c.wallpaper as usize == i) });
+            out.push(Item { hit: Hit::Command(id::WALLPAPER + i), area, label: label.to_string(), note: String::new(), kind: Kind::Tile(i as u32, c.wallpaper as usize == i) });
         }
         down = 222.0;
     }
     for (i, (hit, label, note, kind)) in rows.into_iter().enumerate() {
         let r = row(i);
-        out.push(Item { hit, area: Rect { y: r.y + down, ..r }, label, note, kind });
+        out.push(Item { hit, area: Rect { y: r.y + down, ..r }, label: label.into(), note, kind });
     }
     out
 }
@@ -195,16 +266,18 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
     p.outline(Rect::new(0.5, 0.5, W - 1.0, H - 1.0), 20.0, rgba(0xffffff, 0.13));
     p.round(Rect::new(X - 13.0, 1.0, 1.0, H - 2.0), 0.0, rgba(0xffffff, 0.07));
     p.text("Notch", Rect::new(24.0, 16.0, 130.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
-    p.text(SECTIONS[view.section].0, Rect::new(X + 2.0, 16.0, 300.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
+    let browser = view.browser.as_ref().filter(|_| view.section == WALLPAPER);
+    let (title, indent) = if browser.is_some() { ("Wallpaper Engine", 32.0) } else { (SECTIONS[view.section].0, 2.0) };
+    p.text(title, Rect::new(X + indent, 16.0, 300.0, 28.0), 17.0, true, white, Align::Left, TEXT, false);
 
     for item in items(view, facts) {
         let (r, hot) = (item.area, view.hover == Some(item.hit) || view.focus == Some(item.hit));
         match (item.hit, item.kind) {
-            (Hit::Close, _) => {
+            (Hit::Close | Hit::Back, _) => {
                 if hot {
                     p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, 15.0, rgba(0xffffff, 0.14));
                 }
-                p.text("\u{E711}", r, 11.0, false, white, Align::Center, ICONS, false);
+                p.text(if item.hit == Hit::Back { "\u{E72B}" } else { "\u{E711}" }, r, 11.0, false, white, Align::Center, ICONS, false);
             }
             (Hit::Section(i), _) => {
                 let on = i == view.section;
@@ -212,14 +285,14 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                     p.round(r, 10.0, rgba(0xffffff, if on { 0.14 } else { 0.06 }));
                 }
                 p.text(SECTIONS[i].1, Rect::new(r.x + 8.0, r.y, 28.0, r.h), 15.0, false, if on { accent } else { soft }, Align::Center, ICONS, false);
-                p.text(item.label, Rect::new(r.x + 44.0, r.y, r.w - 50.0, r.h), 13.5, on, white, Align::Left, TEXT, false);
+                p.text(&item.label, Rect::new(r.x + 44.0, r.y, r.w - 50.0, r.h), 13.5, on, white, Align::Left, TEXT, false);
             }
             (_, Kind::Tile(i, on)) => {
                 match view.stills.get(i as usize).and_then(|s| s.as_ref()) {
                     Some(still) => p.art(Some(still), r, 12.0),
                     None => {
                         p.round(r, 12.0, rgba(0xffffff, if hot { 0.12 } else { 0.07 }));
-                        let icon = if i == 0 { "\u{E733}" } else { "\u{E714}" };
+                        let icon = ["\u{E733}", "\u{E714}", "\u{E8B9}"][(i as usize).saturating_sub(3).min(2)];
                         p.text(icon, r, 20.0, false, soft, Align::Center, ICONS, false);
                     }
                 }
@@ -229,15 +302,32 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                 } else if hot {
                     p.outline(r, 12.0, rgba(0xffffff, 0.5));
                 }
-                p.text(item.label, Rect::new(r.x, r.y + r.h + 4.0, r.w, 20.0), 12.0, on, if on { white } else { soft }, Align::Center, TEXT, false);
+                p.text(&item.label, Rect::new(r.x, r.y + r.h + 4.0, r.w, 20.0), 12.0, on, if on { white } else { soft }, Align::Center, TEXT, false);
+            }
+            (Hit::Project(i), Kind::Small(on)) => {
+                match browser.and_then(|b| b.pictures.get(&i)) {
+                    Some(picture) => p.art(Some(picture), r, 10.0),
+                    None => {
+                        p.round(r, 10.0, rgba(0xffffff, 0.07));
+                        p.text("\u{E8B9}", r, 16.0, false, soft, Align::Center, ICONS, false);
+                    }
+                }
+                if on {
+                    p.outline(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0), 12.0, accent);
+                    p.outline(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), 11.0, accent);
+                } else if hot {
+                    p.outline(r, 10.0, rgba(0xffffff, 0.5));
+                }
+                p.text(&item.label, Rect::new(r.x, r.y + r.h + 2.0, r.w, 18.0), 11.0, on, if on || hot { white } else { soft }, Align::Center, TEXT, false);
             }
             (_, kind) => {
                 p.round(r, 12.0, rgba(0xffffff, if hot { 0.09 } else { 0.05 }));
-                let wide = r.w - if matches!(kind, Kind::Button(_)) { 190.0 } else { 84.0 };
+                let narrow = r.w < 300.0;
+                let wide = r.w - if !matches!(kind, Kind::Button(_)) { 84.0 } else if narrow { 128.0 } else { 190.0 };
                 if item.note.is_empty() {
-                    p.text(item.label, Rect::new(r.x + 16.0, r.y, wide, r.h), 13.5, false, white, Align::Left, TEXT, false);
+                    p.text(&item.label, Rect::new(r.x + 16.0, r.y, wide, r.h), 13.5, false, white, Align::Left, TEXT, false);
                 } else {
-                    p.text(item.label, Rect::new(r.x + 16.0, r.y + 6.0, wide, 20.0), 13.5, false, white, Align::Left, TEXT, false);
+                    p.text(&item.label, Rect::new(r.x + 16.0, r.y + 6.0, wide, 20.0), 13.5, false, white, Align::Left, TEXT, false);
                     p.text(&item.note, Rect::new(r.x + 16.0, r.y + 25.0, if matches!(item.hit, Hit::Key(_)) { wide + 8.0 } else { wide }, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
                 }
                 match kind {
@@ -248,15 +338,16 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                     }
                     Kind::Button(text) => {
                         let waiting = matches!(item.hit, Hit::Key(i) if view.capturing == Some(i));
-                        let w = (p.measure(&text, 12.5, true) + 28.0).clamp(64.0, 156.0);
-                        let b = Rect::new(r.x + r.w - 16.0 - w, r.y + r.h / 2.0 - 14.0, w, 28.0);
+                        let w = (p.measure(&text, 12.5, true) + 28.0).clamp(64.0, if narrow { 100.0 } else { 156.0 });
+                        let edge = if narrow { 10.0 } else { 16.0 };
+                        let b = Rect::new(r.x + r.w - edge - w, r.y + r.h / 2.0 - 14.0, w, 28.0);
                         p.round(b, 14.0, rgba(0xffffff, if hot { 0.2 } else { 0.12 }));
                         if waiting {
                             p.outline(b, 14.0, accent);
                         }
                         p.text(&text, Rect::new(b.x + 8.0, b.y, b.w - 16.0, b.h), 12.5, true, white, Align::Center, TEXT, false);
                     }
-                    Kind::Tile(..) => {}
+                    Kind::Tile(..) | Kind::Small(_) => {}
                 }
             }
         }
@@ -264,7 +355,26 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
             p.outline(r, 12.0, white);
         }
     }
-    if view.section == 3 {
+    if let Some(b) = browser {
+        let rows = b.projects.as_ref().map_or(0, |v| v.len().div_ceil(ACROSS));
+        let message = match &b.projects {
+            None => "Looking for wallpapers...",
+            Some(v) if v.is_empty() && b.missing => "Wallpaper Engine is not installed",
+            Some(v) if v.is_empty() => "No wallpapers yet",
+            _ => "",
+        };
+        p.text(message, Rect::new(X, TOP, INNER, 290.0), 13.5, false, soft, Align::Center, TEXT, false);
+        if rows > DOWN {
+            let (track, h) = (298.0, 298.0 * DOWN as f32 / rows as f32);
+            p.round(Rect::new(W - 13.0, TOP + (track - h) * b.scroll as f32 / (rows - DOWN) as f32, 4.0, h), 2.0, rgba(0xffffff, 0.25));
+        }
+    }
+    if view.section == TASKBAR {
+        for (i, line) in ["Undo puts back what you had before using Notch.", "Windows keeps its Widgets button to itself, so that stays in Windows settings."].iter().enumerate() {
+            p.text(line, Rect::new(X + 2.0, TOP + 306.0 + i as f32 * 19.0, INNER, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
+        }
+    }
+    if view.section == SHORTCUTS {
         let y = row(3).y + 6.0;
         for (i, line) in [("Arrow keys", "switch page, or move through a list"), ("Enter or 1 to 5", "pastes into the window you were in"), ("Delete", "forgets the selected text"), ("Space", "plays or pauses, and starts the timer"), ("Esc", "closes the island")].iter().enumerate() {
             let y = y + i as f32 * 23.0;
@@ -347,10 +457,22 @@ pub fn open() {
     }
 }
 
+/// Opens the list of Wallpaper Engine's wallpapers.
+pub fn browse() {
+    open_at(WALLPAPER);
+    with_app(|a| {
+        let scale = a.scale;
+        if let Some(hwnd) = a.settings.as_ref().map(|s| s.hwnd) {
+            let size = ((SMALL.0 * scale).round() as u32, (SMALL.1 * scale).round() as u32);
+            a.settings_view(|v| v.browser = Some(Browser::open(hwnd, size)));
+        }
+    });
+}
+
 /// Opens the window on one of its sections.
 pub fn open_at(section: usize) {
     open();
-    with_app(|a| a.settings_view(|v| v.section = section));
+    with_app(|a| a.settings_view(|v| (v.section, v.browser) = (section, None)));
 }
 
 impl App {
@@ -381,6 +503,19 @@ impl App {
         }
     }
 
+    /// Moves through Wallpaper Engine's wallpapers, and asks for the pictures now in view.
+    fn scroll_projects(&mut self, rows: isize) {
+        self.settings_view(|v| {
+            let Some(b) = &mut v.browser else { return };
+            let count = b.projects.as_ref().map_or(0, |p| p.len());
+            let furthest = count.div_ceil(ACROSS).saturating_sub(DOWN);
+            b.scroll = b.scroll.saturating_add_signed(rows).min(furthest);
+            // One screen ahead as well, so scrolling looks smooth.
+            let first = b.scroll * ACROSS;
+            b.want(first..(first + 2 * ACROSS * DOWN).min(count));
+        });
+    }
+
     /// The keys pressed while a shortcut is being chosen.
     fn capture(&mut self, which: usize, code: u32, mods: u32) {
         let pressed = VIRTUAL_KEY(code as u16);
@@ -408,8 +543,31 @@ fn act(hwnd: HWND, hit: Hit) {
             let _ = DestroyWindow(hwnd);
         },
         Hit::Section(i) => {
-            with_app(|a| a.settings_view(|v| (v.section, v.capturing, v.problem) = (i, None, "")));
+            with_app(|a| a.settings_view(|v| (v.section, v.capturing, v.problem, v.browser) = (i, None, "", None)));
         }
+        Hit::Back => {
+            with_app(|a| a.settings_view(|v| (v.browser, v.problem, v.hover, v.focus) = (None, "", None, None)));
+        }
+        Hit::Project(i) => {
+            let project = with_app(|a| a.settings.as_ref()?.view.browser.as_ref()?.projects.as_ref()?.get(i).cloned()).flatten();
+            let Some(project) = project else { return };
+            if !project.video && !engine::ready() {
+                with_app(|a| a.settings_view(|v| v.problem = "Open it once first, then choose again"));
+                return;
+            }
+            with_app(|a| {
+                let path = project.path.to_string_lossy().into_owned();
+                if project.video {
+                    a.config.video = path;
+                    a.set_wallpaper(4);
+                    a.config.save();
+                } else {
+                    a.show_engine(path);
+                }
+                a.settings_view(|v| v.problem = "");
+            });
+        }
+        Hit::Command(id::ENGINE) => browse(),
         Hit::Key(i) => {
             with_app(|a| a.settings_view(|v| (v.capturing, v.problem) = (if v.capturing == Some(i) { None } else { Some(i) }, "")));
         }
@@ -446,6 +604,18 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
             });
         }
+        engine::WM_ENGINE => {
+            with_app(|a| {
+                if let Some(b) = a.settings.as_mut().and_then(|s| s.view.browser.as_mut()) {
+                    b.collect(&a.f);
+                    a.scroll_projects(0);
+                }
+            });
+        }
+        WM_MOUSEWHEEL => {
+            let up = (wparam.0 >> 16) as i16 > 0;
+            with_app(|a| a.scroll_projects(if up { -1 } else { 1 }));
+        }
         WM_MOUSE_LEFT => {
             with_app(|a| a.settings_view(|v| v.hover = None));
         }
@@ -460,7 +630,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let code = wparam.0 as u32;
-            let Some(view) = with_app(|a| a.settings.as_ref().map(|s| (s.view.capturing, s.view.focus, s.view.section))).flatten() else { return LRESULT(0) };
+            let Some(view) = with_app(|a| a.settings.as_ref().map(|s| (s.view.capturing, s.view.focus, s.view.section, s.view.browser.is_some()))).flatten() else { return LRESULT(0) };
             if let Some(which) = view.0 {
                 with_app(|a| a.capture(which, code, keys::held()));
                 return LRESULT(0);
@@ -469,7 +639,17 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             match VIRTUAL_KEY(code as u16) {
+                VK_ESCAPE | VK_BACK if view.3 => act(hwnd, Hit::Back),
                 VK_ESCAPE => act(hwnd, Hit::Close),
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT if view.3 => {
+                    let step = match VIRTUAL_KEY(code as u16) {
+                        VK_UP => -1,
+                        VK_DOWN => 1,
+                        VK_PRIOR => -(DOWN as isize),
+                        _ => DOWN as isize,
+                    };
+                    with_app(|a| a.scroll_projects(step));
+                }
                 VK_RETURN | VK_SPACE => {
                     // Holding the key down must not flip a switch over and over.
                     if let Some(hit) = view.1.filter(|_| lparam.0 & (1 << 30) == 0) {
@@ -539,8 +719,21 @@ mod tests {
                 }
             }
         }
+        for (count, scroll) in [(0, 0), (5, 0), (41, 0), (41, 8)] {
+            let mut browser = Browser::sample(count);
+            browser.scroll = scroll;
+            let browser = Some(browser);
+            let all = items(&View { section: WALLPAPER, browser, ..Default::default() }, &facts);
+            let shown = all.iter().filter(|i| matches!(i.hit, Hit::Project(_))).count();
+            assert_eq!(shown, (count - scroll * ACROSS).min(ACROSS * DOWN));
+            for (i, a) in all.iter().enumerate() {
+                let r = a.area;
+                assert!(r.x + r.w <= W - 12.0 && r.y + r.h <= H - 12.0, "{:?}", a.hit);
+                assert!(all[i + 1..].iter().all(|b| r.x + r.w <= b.area.x || b.area.x + b.area.w <= r.x || r.y + r.h <= b.area.y || b.area.y + b.area.h <= r.y), "{:?}", a.hit);
+            }
+        }
         // Everything the old tray menu could do is still reachable.
-        for id in [100, 101, 102, 103, 104, 110, 111, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
+        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
             assert!(seen.contains(&id), "{id} is missing");
         }
     }

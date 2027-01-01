@@ -8,6 +8,7 @@ mod clock;
 mod config;
 mod connect;
 mod draw;
+mod engine;
 mod island;
 mod keys;
 mod library;
@@ -22,6 +23,7 @@ mod settings;
 mod shelf;
 mod shrink;
 mod system;
+mod taskbar;
 mod town;
 mod web;
 mod wallpaper;
@@ -499,6 +501,9 @@ impl App {
                 self.extras.mixer.refresh();
             }
             self.extras.online.keep_fresh();
+            if self.config.fade > 0 && !self.quiet {
+                taskbar::fade(self.config.fade);
+            }
             self.refresh_library();
             self.show_outside();
             self.paint_settings();
@@ -579,10 +584,23 @@ impl App {
         Some(self.config.video.clone())
     }
 
+    /// Hands the desktop over to Wallpaper Engine.
+    fn show_engine(&mut self, project: String) {
+        engine::show(&project);
+        self.config.engine = project;
+        self.set_wallpaper(5);
+        self.config.save();
+    }
+
     /// Switches wallpaper, keeping the old one if the new one cannot start.
     fn set_wallpaper(&mut self, choice: u32) {
-        let had = self.wallpaper.is_some();
-        if choice == 0 {
+        let engine = self.config.wallpaper == 5;
+        let had = self.wallpaper.is_some() || engine;
+        if choice == 5 {
+            // Wallpaper Engine draws it, and pauses by its own rules.
+            self.wallpaper = None;
+            (self.playing_copy, self.waiting_copy) = (None, false);
+        } else if choice == 0 {
             self.wallpaper = None;
             if had {
                 // Repaint the ordinary wallpaper.
@@ -592,6 +610,9 @@ impl App {
             }
         } else {
             let Some(video) = (if choice == 4 { self.video_to_play() } else { Some(String::new()) }) else {
+                if engine {
+                    engine::close();
+                }
                 if self.config.wallpaper != 4 {
                     self.config.wallpaper = 4;
                     self.config.save();
@@ -610,6 +631,9 @@ impl App {
                     return;
                 }
             }
+        }
+        if engine && choice != 5 {
+            engine::close();
         }
         if self.config.wallpaper != choice {
             self.config.wallpaper = choice;
@@ -716,12 +740,8 @@ impl App {
                     let _ = PostMessageW(Some(s.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
-            let (iw, ih) = (px(island::WIDTH), px(island::HEIGHT));
-            if let Ok(s) = Surface::new(&self.f, iw, ih, scale) {
+            if let Ok(s) = Surface::new(&self.f, px(island::WIDTH), px(island::HEIGHT), scale) {
                 self.island_surface = s;
-                unsafe {
-                    let _ = SetWindowPos(self.island_hwnd, None, (screen.0 - iw) / 2, 0, iw, ih, SWP_NOACTIVATE | SWP_NOZORDER);
-                }
             }
             for kind in 0..self.widgets.len() {
                 let m = 2.0 * widgets::MARGIN;
@@ -732,6 +752,11 @@ impl App {
             }
             self.wallpaper = None;
             self.set_wallpaper(self.config.wallpaper);
+        }
+        // Under the taskbar, if that is at the top.
+        let (iw, ih) = (px(island::WIDTH), px(island::HEIGHT));
+        unsafe {
+            let _ = SetWindowPos(self.island_hwnd, None, (screen.0 - iw) / 2, work_area(screen).top, iw, ih, SWP_NOACTIVATE | SWP_NOZORDER);
         }
         // Saved positions are left alone, so widgets return when the old resolution does.
         for kind in 0..self.widgets.len() {
@@ -1527,6 +1552,25 @@ fn menu(main: HWND) {
     with_app(|a| a.paint_settings());
 }
 
+/// A switch flips; anything else asks.
+fn change_taskbar(owner: HWND, which: usize) {
+    let Some(setting) = taskbar::SETTINGS.get(which) else { return };
+    let now = taskbar::get(which);
+    let value = if setting.options.is_empty() {
+        1 - now.min(1)
+    } else {
+        let entries = setting.options.iter().map(|o| (o.1.to_string(), o.0 == now)).collect();
+        let Some((_, i)) = choose(owner, &[("", entries)]) else { return };
+        setting.options[i].0
+    };
+    with_app(|a| {
+        if !taskbar::set(which, value, &mut a.config.taskbar) {
+            a.balloon("Windows did not allow that change.");
+        }
+        a.config.save();
+    });
+}
+
 /// Carries out a choice from the tray menu or the settings window, also while the app is free.
 fn command(owner: HWND, chosen: usize) {
     match chosen {
@@ -1546,6 +1590,45 @@ fn command(owner: HWND, chosen: usize) {
                     a.config.save();
                 }
                 a.set_wallpaper(choice);
+            });
+        }
+        id::ENGINE => {
+            let last = with_app(|a| a.config.engine.clone()).unwrap_or_default();
+            if std::path::Path::new(&last).is_file() && engine::ready() {
+                with_app(|a| a.show_engine(last));
+            } else {
+                settings::browse();
+            }
+        }
+        id::ENGINE_OPEN => engine::open(),
+        400..=409 => change_taskbar(owner, chosen - id::TASKBAR),
+        id::HIDE => {
+            with_app(|a| {
+                // Windows only hides it at the top and bottom.
+                if !taskbar::hides() && taskbar::at_side() {
+                    a.balloon("Windows cannot hide the taskbar while it is at the side.");
+                    return;
+                }
+                taskbar::set_hide(!taskbar::hides(), &mut a.config.taskbar);
+                a.config.save();
+            });
+        }
+        id::FADE => {
+            let now = with_app(|a| a.config.fade).unwrap_or(0);
+            let entries = taskbar::FADES.iter().enumerate().map(|(i, f)| (f.0.to_string(), i == now)).collect();
+            if let Some((_, i)) = choose(owner, &[("", entries)]) {
+                with_app(|a| {
+                    a.config.fade = i;
+                    a.config.save();
+                });
+                taskbar::fade(i);
+            }
+        }
+        id::UNDO => {
+            with_app(|a| {
+                taskbar::restore(&mut a.config.taskbar);
+                a.config.fade = 0;
+                a.config.save();
             });
         }
         id::VIDEO => {
@@ -1582,6 +1665,9 @@ fn command(owner: HWND, chosen: usize) {
         id::GAME_MODE => {
             with_app(|a| {
                 a.config.game_mode = !a.config.game_mode;
+                if a.config.wallpaper == 5 {
+                    engine::pause(a.config.game_mode);
+                }
                 a.config.save();
                 a.update_state();
                 a.paint_island();
@@ -1844,6 +1930,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_DISPLAYCHANGE | WM_DPICHANGED => unsafe {
             SetTimer(Some(hwnd), LAYOUT, 1500, None);
         },
+        // The taskbar moved, grew or shrank.
+        WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => unsafe {
+            SetTimer(Some(hwnd), LAYOUT, 400, None);
+        },
         // Lock and unlock.
         0x02B1 if wparam.0 == 7 || wparam.0 == 8 => {
             with_app(|a| {
@@ -1996,12 +2086,26 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     config.town = "Paris, France|0|0".into();
     let stills = settings::stills(&f, 1.0);
     for section in 0..settings::SECTIONS.len() {
-        let capturing = (section == 3).then_some(1);
+        let capturing = (section == settings::SHORTCUTS).then_some(1);
         let view = settings::View { section, capturing, hover: Some(settings::Hit::Section(1)), stills: stills.clone(), ..Default::default() };
         let facts = settings::Facts { config: &config, startup: true, keys_ok: [false, true], accent: 0x0a84ff, library: &extras.library };
         let s = Surface::new(&f, (settings::W + 2.0 * settings::MARGIN) as i32, (settings::H + 2.0 * settings::MARGIN) as i32, 1.0)?;
         s.paint(&f, |p| settings::draw(p, &view, &facts));
         let _ = s.save_bmp(&folder.join(format!("settings{section}.bmp")));
+    }
+    // What is really installed, if anything.
+    let mut browser = engine::Browser::open(HWND::default(), (98, 74));
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        browser.collect(&f);
+        browser.want(0..browser.projects.as_ref().map_or(0, |p| p.len().min(12)));
+    }
+    for (name, browser) in [("settings-engine", browser), ("settings-engine-sample", engine::Browser::sample(30))] {
+        let view = settings::View { section: 1, hover: Some(settings::Hit::Project(1)), browser: Some(browser), ..Default::default() };
+        let facts = settings::Facts { config: &config, startup: true, keys_ok: [true; 2], accent: 0x0a84ff, library: &extras.library };
+        let s = Surface::new(&f, (settings::W + 2.0 * settings::MARGIN) as i32, (settings::H + 2.0 * settings::MARGIN) as i32, 1.0)?;
+        s.paint(&f, |p| settings::draw(p, &view, &facts));
+        let _ = s.save_bmp(&folder.join(format!("{name}.bmp")));
     }
     island.clock.view = clock::Kind::Focus;
     island.clock.toggle(std::time::Instant::now());
@@ -2077,7 +2181,7 @@ fn run() -> Result<()> {
             w!("NotchIsland"),
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             (screen.0 - iw) / 2,
-            0,
+            work_area(screen).top,
             iw,
             ih,
         )?;
@@ -2191,6 +2295,14 @@ fn run() -> Result<()> {
         app.config.save();
         app.show_widgets();
         app.set_wallpaper(app.config.wallpaper);
+        if app.config.wallpaper == 5 {
+            engine::start_later();
+        } else if !app.config.engine.is_empty() {
+            engine::close_later(app.config.engine.clone());
+        }
+        if app.config.fade > 0 {
+            taskbar::fade(app.config.fade);
+        }
         app.update_state();
         SetTimer(Some(main), TICK, 500, None);
         APP.set(Some(app));
@@ -2204,6 +2316,9 @@ fn run() -> Result<()> {
         }
 
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray);
+        if with_app(|a| a.config.fade > 0) == Some(true) {
+            taskbar::fade(0);
+        }
         APP.set(None); // removes the wallpaper window
     }
     Ok(())

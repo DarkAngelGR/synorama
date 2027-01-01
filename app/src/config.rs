@@ -7,9 +7,14 @@ pub const WIDGETS: usize = 4;
 
 #[derive(Clone)]
 pub struct Config {
-    /// 0 = off, 1..=3 = built-in animation, 4 = the user's video
+    /// 0 = off, 1..=3 = built-in animation, 4 = the user's video, 5 = Wallpaper Engine
     pub wallpaper: u32,
     pub video: String,
+    /// The project Wallpaper Engine was last asked to show.
+    pub engine: String,
+    /// How see-through the taskbar is, and what its settings were before Notch.
+    pub fade: usize,
+    pub taskbar: crate::taskbar::Before,
     pub widget_on: [bool; WIDGETS],
     pub widget_pos: [(i32, i32); WIDGETS],
     pub locked: bool,
@@ -51,6 +56,9 @@ impl Config {
         let mut c = Config {
             wallpaper: 1,
             video: String::new(),
+            engine: String::new(),
+            fade: 0,
+            taskbar: Default::default(),
             // Now playing starts off: the island already shows the song.
             widget_on: [true, false, true, true],
             widget_pos: default_positions(screen_w, scale),
@@ -74,6 +82,9 @@ impl Config {
             match key {
                 "wallpaper" => c.wallpaper = value.parse().unwrap_or(1),
                 "video" => c.video = value.to_string(),
+                "engine" => c.engine = value.to_string(),
+                "fade" => c.fade = value.parse().unwrap_or(0),
+                "taskbar" => c.taskbar.0 = value.to_string(),
                 "locked" => c.locked = value == "1",
                 "game_mode" => c.game_mode = value == "1",
                 "low_fps" => c.low_fps = value == "1",
@@ -122,6 +133,7 @@ impl Config {
             self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8, self.clipboard as u8, self.alerts as u8, self.lyrics as u8, self.fahrenheit as u8, self.town
         );
         out += &format!("shortcuts={}\nkey_island={}\nkey_clipboard={}\n", self.shortcuts as u8, Key::save(self.keys[keys::ISLAND]), Key::save(self.keys[keys::CLIPBOARD]));
+        out += &format!("engine={}\nfade={}\ntaskbar={}\n", self.engine, self.fade, self.taskbar.0);
         out += &format!("episodes={}\nready={}\n", self.episodes, self.ready as u8);
         for (name, s) in library::NAMES.iter().zip(&self.servers).filter(|(_, s)| s.used()) {
             let name = name.to_lowercase();

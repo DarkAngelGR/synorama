@@ -14,6 +14,9 @@ pub struct Config {
     pub engine: String,
     /// How see-through the taskbar is, and what its settings were before Notch.
     pub fade: usize,
+    /// Blurs what is behind the taskbar, and gives it a colour: "", "accent" or "RRGGBB".
+    pub blur: bool,
+    pub colour: String,
     /// Only while no window fills the screen.
     pub fade_desktop: bool,
     pub taskbar: crate::taskbar::Before,
@@ -61,6 +64,8 @@ impl Config {
             engine: String::new(),
             fade: 0,
             fade_desktop: false,
+            blur: false,
+            colour: String::new(),
             taskbar: Default::default(),
             // Now playing starts off: the island already shows the song.
             widget_on: [true, false, true, true],
@@ -87,6 +92,8 @@ impl Config {
                 "video" => c.video = value.to_string(),
                 "engine" => c.engine = value.to_string(),
                 "fade" => c.fade = value.parse().unwrap_or(0),
+                "blur" => c.blur = value == "1",
+                "colour" => c.colour = value.to_string(),
                 "fade_desktop" => c.fade_desktop = value == "1",
                 "taskbar" => c.taskbar.0 = value.to_string(),
                 "locked" => c.locked = value == "1",
@@ -138,6 +145,7 @@ impl Config {
         );
         out += &format!("shortcuts={}\nkey_island={}\nkey_clipboard={}\n", self.shortcuts as u8, Key::save(self.keys[keys::ISLAND]), Key::save(self.keys[keys::CLIPBOARD]));
         out += &format!("engine={}\nfade={}\nfade_desktop={}\ntaskbar={}\n", self.engine, self.fade, self.fade_desktop as u8, self.taskbar.0);
+        out += &format!("blur={}\ncolour={}\n", self.blur as u8, self.colour);
         out += &format!("episodes={}\nready={}\n", self.episodes, self.ready as u8);
         for (name, s) in library::NAMES.iter().zip(&self.servers).filter(|(_, s)| s.used()) {
             let name = name.to_lowercase();

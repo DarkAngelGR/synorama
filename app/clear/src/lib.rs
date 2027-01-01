@@ -1,14 +1,16 @@
 //! The part of Notch that Explorer loads when the see-through taskbar is turned on.
 //! It uses the interface Visual Studio uses to look at a running program's layout (xamlOM.h),
-//! finds the taskbar's background and changes how solid it is. Nothing else is touched.
+//! finds the taskbar's background and changes its colour, blur and strength. Nothing else is touched.
 //! When Notch ends, for whatever reason, the background is put back.
 #![allow(non_snake_case)]
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use windows::core::*;
+use windows::Foundation::{IReference, PropertyValue};
+use windows::UI::Color;
 use windows::UI::Core::{CoreDispatcher, CoreDispatcherPriority, DispatchedHandler};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -16,6 +18,7 @@ use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::WinRT::RoGetActivationFactory;
 
 include!("shared.rs");
 
@@ -101,6 +104,122 @@ unsafe trait IDependencyObject: IUnknown {
     unsafe fn Dispatcher(&self, dispatcher: *mut *mut c_void) -> HRESULT;
 }
 
+#[interface("786F2B75-9AA0-454D-AE06-A2466E37C832")]
+unsafe trait IShape: IUnknown {
+    unsafe fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    unsafe fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    unsafe fn Fill(&self, brush: *mut *mut c_void) -> HRESULT;
+    unsafe fn SetFill(&self, brush: *mut c_void) -> HRESULT;
+}
+
+// windows.ui.xaml.media.h
+#[interface("D935CE0C-86F5-4DA6-8A27-B1619EF7F92B")]
+unsafe trait ISolidColorBrushFactory: IUnknown {
+    unsafe fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    unsafe fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    unsafe fn CreateInstanceWithColor(&self, colour: Color, brush: *mut *mut c_void) -> HRESULT;
+}
+
+#[interface("81A32568-F6CC-4013-8363-928AE23B7A61")]
+unsafe trait IAcrylicBrushFactory: IUnknown {
+    unsafe fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    unsafe fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    unsafe fn CreateInstance(&self, outer: *mut c_void, inner: *mut *mut c_void, brush: *mut *mut c_void) -> HRESULT;
+}
+
+#[interface("79BBCF4E-CD66-4F1B-A8B6-CD6D2977C18D")]
+unsafe trait IAcrylicBrush: IUnknown {
+    unsafe fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    unsafe fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    unsafe fn BackgroundSource(&self, value: *mut i32) -> HRESULT;
+    unsafe fn SetBackgroundSource(&self, value: i32) -> HRESULT;
+    unsafe fn TintColor(&self, value: *mut Color) -> HRESULT;
+    unsafe fn SetTintColor(&self, value: Color) -> HRESULT;
+    unsafe fn TintOpacity(&self, value: *mut f64) -> HRESULT;
+    unsafe fn SetTintOpacity(&self, value: f64) -> HRESULT;
+}
+
+#[interface("C9645383-B19E-5AC0-86FF-3D90506DBCDA")]
+unsafe trait IAcrylicBrush2: IUnknown {
+    unsafe fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    unsafe fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    unsafe fn TintLuminosityOpacity(&self, value: *mut *mut c_void) -> HRESULT;
+    unsafe fn SetTintLuminosityOpacity(&self, value: *mut c_void) -> HRESULT;
+}
+
+#[interface("03E432D9-B35C-4A79-811C-C5652004DA0E")]
+unsafe trait IXamlCompositionBrushBase: IUnknown {
+    unsafe fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    unsafe fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    unsafe fn FallbackColor(&self, value: *mut Color) -> HRESULT;
+    unsafe fn SetFallbackColor(&self, value: Color) -> HRESULT;
+}
+
+/// What Notch wants the background to look like.
+#[derive(Clone, Copy)]
+struct Look {
+    solid: f64,
+    colour: u32,
+    blur: bool,
+}
+
+const USUAL: Look = Look { solid: 1.0, colour: NO_COLOUR, blur: false };
+
+fn colour(rgb: u32, solid: f64) -> Color {
+    Color { A: (solid * 255.0) as u8, R: (rgb >> 16) as u8, G: (rgb >> 8) as u8, B: rgb as u8 }
+}
+
+/// Takes over what Windows handed out.
+unsafe fn own(object: *mut c_void) -> Result<IUnknown> {
+    if object.is_null() {
+        return Err(E_POINTER.into());
+    }
+    Ok(IUnknown::from_raw(object))
+}
+
+/// Made on the taskbar's thread. Nothing means: the brush Windows uses.
+unsafe fn brush(look: Look) -> Result<Option<IUnknown>> {
+    let mut made = std::ptr::null_mut();
+    if look.blur {
+        let factory: IAcrylicBrushFactory = RoGetActivationFactory(h!("Windows.UI.Xaml.Media.AcrylicBrush"))?;
+        let mut inner = std::ptr::null_mut();
+        factory.CreateInstance(std::ptr::null_mut(), &mut inner, &mut made).ok()?;
+        let (made, _inner) = (own(made)?, own(inner));
+        let tint = if look.colour == NO_COLOUR { 0x101014 } else { look.colour };
+        let acrylic: IAcrylicBrush = made.cast()?;
+        // What is behind the bar. The other source, 0, is refused to windows that are not in front.
+        acrylic.SetBackgroundSource(1).ok()?;
+        acrylic.SetTintColor(colour(tint, 1.0)).ok()?;
+        acrylic.SetTintOpacity(look.solid).ok()?;
+        // Otherwise Windows picks a milky layer of its own.
+        let layer: IReference<f64> = PropertyValue::CreateDouble(look.solid)?.cast()?;
+        made.cast::<IAcrylicBrush2>()?.SetTintLuminosityOpacity(layer.as_raw()).ok()?;
+        // Shown when Windows has transparency effects turned off.
+        made.cast::<IXamlCompositionBrushBase>()?.SetFallbackColor(colour(tint, look.solid.max(0.5))).ok()?;
+        return Ok(Some(made));
+    }
+    if look.colour == NO_COLOUR {
+        return Ok(None);
+    }
+    let factory: ISolidColorBrushFactory = RoGetActivationFactory(h!("Windows.UI.Xaml.Media.SolidColorBrush"))?;
+    factory.CreateInstanceWithColor(colour(look.colour, 1.0), &mut made).ok()?;
+    own(made).map(Some)
+}
+
+/// The rectangle that is filled, and how Windows filled it.
+#[derive(Clone)]
+struct Filled {
+    shape: IShape,
+    usual: Option<IUnknown>,
+    changed: Arc<AtomicBool>,
+}
+
 /// Something painted behind the icons. Touched only on the taskbar's own thread.
 #[derive(Clone)]
 struct Piece {
@@ -108,30 +227,57 @@ struct Piece {
     dispatcher: CoreDispatcher,
     /// How solid Windows made it.
     usual: f64,
+    fill: Option<Filled>,
 }
 unsafe impl Send for Piece {}
 
 impl Piece {
     /// Called on the taskbar's thread, while the piece is being added.
-    unsafe fn new(layout: &IXamlDiagnostics, handle: Handle) -> Result<Piece> {
+    unsafe fn new(layout: &IXamlDiagnostics, handle: Handle, filled: bool) -> Result<Piece> {
         let (mut object, mut dispatcher, mut usual) = (std::ptr::null_mut(), std::ptr::null_mut(), 1.0);
         layout.GetIInspectableFromHandle(handle, &mut object).ok()?;
-        let object = IUnknown::from_raw_borrowed(&object).map(|_| IUnknown::from_raw(object)).ok_or(E_POINTER)?;
+        let object = own(object)?;
         let element: IUIElement = object.cast()?;
         element.Opacity(&mut usual).ok()?;
         object.cast::<IDependencyObject>()?.Dispatcher(&mut dispatcher).ok()?;
-        if dispatcher.is_null() {
-            return Err(E_POINTER.into());
+        let dispatcher = own(dispatcher)?.cast()?;
+        let fill = if filled {
+            let (shape, mut old) = (object.cast::<IShape>()?, std::ptr::null_mut());
+            shape.Fill(&mut old).ok()?;
+            Some(Filled { shape, usual: own(old).ok(), changed: Default::default() })
+        } else {
+            None
+        };
+        Ok(Piece { element, dispatcher, usual, fill })
+    }
+
+    unsafe fn paint(&self, look: Look) -> Result<()> {
+        let mut solid = look.solid;
+        if let Some(fill) = &self.fill {
+            let new = brush(look)?;
+            // Left alone for as long as only the strength matters.
+            if new.is_some() || fill.changed.load(Relaxed) {
+                fill.changed.store(new.is_some(), Relaxed);
+                let brush = new.as_ref().or(fill.usual.as_ref());
+                fill.shape.SetFill(brush.map_or(std::ptr::null_mut(), |b| b.as_raw())).ok()?;
+            }
+            if look.blur {
+                // The brush itself knows how strong its colour is.
+                solid = 1.0;
+            }
         }
-        Ok(Piece { element, dispatcher: CoreDispatcher::from_raw(dispatcher), usual })
+        self.element.SetOpacity(self.usual * solid).ok()
     }
 
     /// Takes effect when the taskbar's thread gets to it.
-    fn paint(&self, solid: u32) -> Result<()> {
+    fn send(&self, look: Look, state: &'static State) -> Result<()> {
         let piece = self.clone();
         let handler = DispatchedHandler::new(move || {
             let piece = &piece;
-            unsafe { piece.element.SetOpacity(piece.usual * solid as f64 / 100.0).ok() }
+            if let Err(e) = unsafe { piece.paint(look) } {
+                state.error.store(e.code().0 as u32, Relaxed);
+            }
+            Ok(())
         });
         self.dispatcher.RunAsync(CoreDispatcherPriority::Normal, &handler).map(|_| ())
     }
@@ -164,8 +310,9 @@ struct Watcher(IXamlDiagnostics);
 
 impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
     unsafe fn OnVisualTreeChange(&self, relation: Relation, element: Element, change: i32) -> HRESULT {
-        let painted = is(element.name, w!("BackgroundFill")) || is(element.name, w!("BackgroundStroke"));
-        let piece = if change == 0 && painted { Piece::new(&self.0, element.handle).ok() } else { None };
+        let filled = is(element.name, w!("BackgroundFill"));
+        let painted = filled || is(element.name, w!("BackgroundStroke"));
+        let piece = if change == 0 && painted { Piece::new(&self.0, element.handle, filled).ok() } else { None };
         let Ok(mut lock) = SEEN.lock() else { return S_OK };
         let seen = lock.get_or_insert_with(Seen::default);
         if change == 0 {
@@ -215,11 +362,16 @@ unsafe fn work(tree: IVisualTreeService, layout: IXamlDiagnostics) -> Option<()>
         if alive.is_none() {
             alive = OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0001), false, ALIVE).ok();
         }
-        let solid = if alive.is_some() { state.solid.load(Relaxed) } else { 100 };
+        let look = if alive.is_some() {
+            Look { solid: state.solid.load(Relaxed).min(100) as f64 / 100.0, colour: state.colour.load(Relaxed), blur: state.blur.load(Relaxed) == 1 }
+        } else {
+            USUAL
+        };
         let pieces: Vec<Piece> = SEEN.lock().ok().and_then(|s| s.as_ref().map(|s| s.pieces.values().cloned().collect())).unwrap_or_default();
         state.found.store(pieces.len() as u32, Relaxed);
+        state.error.store(0, Relaxed);
         for piece in pieces {
-            if let Err(e) = piece.paint(solid) {
+            if let Err(e) = piece.send(look, state) {
                 state.error.store(e.code().0 as u32, Relaxed);
             }
         }

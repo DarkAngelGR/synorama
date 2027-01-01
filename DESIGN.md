@@ -22,7 +22,7 @@ Native Rust was chosen.
 (the user's own Radarr and Sonarr, plus posters from TMDB and TheTVDB; API keys are encrypted with Windows' DPAPI
 and sent only to the typed address, redirects are never followed), no admin rights to run, no injection into other programs,
 with one exception the user asked for: the see-through taskbar. When it is on, Explorer loads a small helper (`app/clear`)
-through Windows' own interface for developer tools (xamlOM.h). It changes the opacity of the taskbar's background and
+through Windows' own interface for developer tools (xamlOM.h). It changes the opacity, colour and blur of the taskbar's background and
 nothing else, puts it back when Notch ends or crashes, and is never loaded while the option is off. Games are not touched.
 
 **Layout:** `app/src` - `main.rs` (windows, tray, timers), `draw.rs` (Direct2D), `system.rs`

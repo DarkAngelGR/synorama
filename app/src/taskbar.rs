@@ -140,13 +140,47 @@ struct Link {
     changed: isize,
 }
 
-/// Sets how solid the background is, leaving the icons alone. Does nothing if it is right already.
+/// Ready-made colours: a name, and what is saved.
+pub const COLOURS: [(&str, &str); 10] = [
+    ("None", ""),
+    ("Windows color", "accent"),
+    ("Black", "000000"),
+    ("White", "ffffff"),
+    ("Blue", "1e66d0"),
+    ("Purple", "7b3fe4"),
+    ("Pink", "e0408a"),
+    ("Red", "d03030"),
+    ("Orange", "e07a1e"),
+    ("Green", "2e9e57"),
+];
+
+pub fn colour_name(saved: &str) -> String {
+    COLOURS.iter().find(|c| c.1 == saved).map_or_else(|| format!("#{}", saved.to_uppercase()), |c| c.0.into())
+}
+
+/// 0xRRGGBB, if a colour is chosen.
+pub fn colour_value(saved: &str) -> Option<u32> {
+    if saved == "accent" {
+        // Stored the other way around: 0xAABBGGRR.
+        return read(w!("Software\\Microsoft\\Windows\\DWM"), "AccentColor").map(|c| (c & 0xff) << 16 | c & 0xff00 | c >> 16 & 0xff);
+    }
+    u32::from_str_radix(saved, 16).ok().filter(|_| saved.len() == 6)
+}
+
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub level: usize,
+    pub colour: Option<u32>,
+    pub blur: bool,
+}
+
+/// Sets what the background looks like, leaving the icons alone. Nothing means: as Windows has it.
 /// Returns false if the helper could not be started.
-pub fn background(level: usize, covered: bool) -> bool {
+pub fn background(look: Option<Look>) -> bool {
     static LINK: OnceLock<Option<Link>> = OnceLock::new();
     static STARTED: AtomicBool = AtomicBool::new(false);
-    let solid = if covered { 100 } else { FADES[level.min(FADES.len() - 1)].1 };
-    if solid == 100 && LINK.get().is_none() {
+    let (solid, colour, blur) = look.map_or((100, NO_COLOUR, 0), |l| (FADES[l.level.min(FADES.len() - 1)].1, l.colour.unwrap_or(NO_COLOUR), l.blur as u32));
+    if (solid, colour, blur) == (100, NO_COLOUR, 0) && LINK.get().is_none() {
         return true;
     }
     let link = LINK.get_or_init(|| unsafe {
@@ -155,10 +189,15 @@ pub fn background(level: usize, covered: bool) -> bool {
         let alive = CreateMutexW(None, true, ALIVE).ok()?;
         WaitForSingleObject(alive, 1000);
         state.solid.store(100, Relaxed);
+        state.colour.store(NO_COLOUR, Relaxed);
+        state.blur.store(0, Relaxed);
+        state.error.store(0, Relaxed);
         Some(Link { state, changed: CreateEventW(None, false, false, CHANGED).ok()?.0 as isize })
     });
     let Some(link) = link else { return false };
-    if link.state.solid.swap(solid, Relaxed) != solid || !STARTED.load(Relaxed) {
+    let s = link.state;
+    let same = [(&s.solid, solid), (&s.colour, colour), (&s.blur, blur)].map(|(place, new)| place.swap(new, Relaxed) == new);
+    if same.contains(&false) || !STARTED.load(Relaxed) {
         unsafe {
             let _ = SetEvent(HANDLE(link.changed as _));
         }
@@ -257,6 +296,14 @@ mod tests {
         b.remember("hide", Some(1));
         assert_eq!(b.0, "TaskbarAl=-;hide=1");
         assert_eq!((b.find("TaskbarAl"), b.find("hide"), b.find("other")), (Some(None), Some(Some(1)), None));
+    }
+
+    #[test]
+    fn colours_are_read() {
+        assert_eq!((colour_value(""), colour_value("zz0000"), colour_value("12345")), (None, None, None));
+        assert_eq!(colour_value("1e66d0"), Some(0x1e66d0));
+        assert_eq!((colour_name("ffffff"), colour_name("12ab34")), ("White".into(), "#12AB34".into()));
+        assert!(COLOURS.iter().skip(2).all(|c| colour_value(c.1).is_some()));
     }
 
     #[test]

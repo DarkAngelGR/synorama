@@ -60,6 +60,8 @@ pub mod id {
     pub const FADE: usize = 411;
     pub const UNDO: usize = 412;
     pub const ONLY_DESKTOP: usize = 413;
+    pub const BLUR: usize = 414;
+    pub const COLOUR: usize = 415;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -156,7 +158,9 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
                 add(Hit::Command(id::TASKBAR + i), s.label, "", kind);
             }
             add(Hit::Command(id::FADE), "See-through", "", button(taskbar::FADES[c.fade.min(3)].0));
+            add(Hit::Command(id::COLOUR), "Color", "", button(&taskbar::colour_name(&c.colour)));
             add(Hit::Command(id::HIDE), "Hide when unused", "", switch(taskbar::hides()));
+            add(Hit::Command(id::BLUR), "Blur", "", switch(c.blur));
             add(Hit::Command(id::ONLY_DESKTOP), "Solid over apps", "", switch(c.fade_desktop));
             add(Hit::Command(id::UNDO), "All changes", "", button("Undo"));
         }
@@ -236,7 +240,7 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             }
             let side = matches!(kind, Kind::Switch(_)) || hit == Hit::Command(id::UNDO);
             let n = if side { &mut right } else { &mut left };
-            out.push(Item { hit, area: Rect::new(if side { X + w + 8.0 } else { X }, TOP + *n as f32 * 50.0, w, 44.0), label: label.into(), note, kind });
+            out.push(Item { hit, area: Rect::new(if side { X + w + 8.0 } else { X }, TOP + *n as f32 * 47.0, w, 42.0), label: label.into(), note, kind });
             *n += 1;
         }
         return out;
@@ -372,8 +376,8 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
         }
     }
     if view.section == TASKBAR {
-        for (i, line) in ["Solid over apps: not see-through while a window is maximized. Undo puts all back.", "Windows keeps its Widgets button to itself, so that stays in Windows settings."].iter().enumerate() {
-            p.text(line, Rect::new(X + 2.0, TOP + 306.0 + i as f32 * 19.0, INNER, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
+        for (i, line) in ["See-through also sets how strong the color is.", "Solid over apps: the normal look while a window is maximized."].iter().enumerate() {
+            p.text(line, Rect::new(X + 2.0, TOP + 330.0 + i as f32 * 19.0, INNER, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
         }
     }
     if view.section == SHORTCUTS {
@@ -735,7 +739,7 @@ mod tests {
             }
         }
         // Everything the old tray menu could do is still reachable.
-        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 413, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
+        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 413, 414, 415, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325] {
             assert!(seen.contains(&id), "{id} is missing");
         }
     }

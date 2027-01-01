@@ -322,8 +322,19 @@ impl App {
         self.sync_keys();
     }
 
+    /// Saves and shows a change to the taskbar's background, and has the result checked.
+    fn taskbar_changed(&mut self) {
+        self.config.save();
+        self.sync_taskbar();
+        unsafe {
+            SetTimer(Some(self.main), CLEAR, 4000, None);
+        }
+    }
+
     fn sync_taskbar(&self) {
-        taskbar::background(self.config.fade, self.config.fade_desktop && self.covered);
+        let c = &self.config;
+        let look = taskbar::Look { level: c.fade, colour: taskbar::colour_value(&c.colour), blur: c.blur };
+        taskbar::background(Some(look).filter(|_| !(c.fade_desktop && self.covered)));
     }
 
     /// Holds the shortcuts only while they can be used, so games get every key.
@@ -1522,6 +1533,26 @@ fn pick_video(owner: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(&file[..n]))
 }
 
+/// Windows' own colour window. Takes and gives 0xRRGGBB.
+fn pick_colour(owner: HWND, now: u32) -> Option<u32> {
+    thread_local! {
+        static OWN: std::cell::Cell<[COLORREF; 16]> = const { std::cell::Cell::new([COLORREF(0xffffff); 16]) };
+    }
+    let turn = |c: u32| (c & 0xff) << 16 | c & 0xff00 | c >> 16 & 0xff;
+    let mut own = OWN.get();
+    let mut dialog = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: COLORREF(turn(now)),
+        lpCustColors: own.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    let chosen = unsafe { ChooseColorW(&mut dialog) }.as_bool();
+    OWN.set(own);
+    chosen.then(|| turn(dialog.rgbResult.0))
+}
+
 /// The tray menu. Must be called while the app is not borrowed, because it pumps messages.
 fn menu(main: HWND) {
     let Some(c) = with_app(|a| a.config.clone()) else { return };
@@ -1622,15 +1653,41 @@ fn command(owner: HWND, chosen: usize) {
             if let Some((_, i)) = choose(owner, &[("", entries)]) {
                 with_app(|a| {
                     a.config.fade = i;
-                    a.config.save();
-                    a.sync_taskbar();
+                    a.taskbar_changed();
                 });
-                if i > 0 {
-                    unsafe {
-                        SetTimer(with_app(|a| a.main), CLEAR, 4000, None);
-                    }
-                }
             }
+        }
+        id::BLUR => {
+            with_app(|a| {
+                a.config.blur = !a.config.blur;
+                // Nothing would shine through otherwise.
+                if a.config.blur && a.config.fade == 0 {
+                    a.config.fade = 2;
+                }
+                a.taskbar_changed();
+            });
+        }
+        id::COLOUR => {
+            let now = with_app(|a| a.config.colour.clone()).unwrap_or_default();
+            let known = taskbar::COLOURS.iter().any(|c| c.1 == now);
+            let mut entries: Vec<_> = taskbar::COLOURS.iter().map(|c| (c.0.to_string(), c.1 == now)).collect();
+            entries.push(("Custom...".into(), !known));
+            let Some((_, i)) = choose(owner, &[("", entries)]) else { return };
+            let picked = match taskbar::COLOURS.get(i) {
+                Some(c) => c.1.to_string(),
+                None => match pick_colour(owner, taskbar::colour_value(&now).unwrap_or(0x1e66d0)) {
+                    Some(c) => format!("{c:06x}"),
+                    None => return,
+                },
+            };
+            with_app(|a| {
+                // At "Clear" there would be nothing to see of it.
+                if !picked.is_empty() && a.config.fade == 3 {
+                    a.config.fade = 2;
+                }
+                a.config.colour = picked;
+                a.taskbar_changed();
+            });
         }
         id::ONLY_DESKTOP => {
             with_app(|a| {
@@ -1642,7 +1699,7 @@ fn command(owner: HWND, chosen: usize) {
         id::UNDO => {
             with_app(|a| {
                 taskbar::restore(&mut a.config.taskbar);
-                a.config.fade = 0;
+                (a.config.fade, a.config.blur, a.config.colour) = (0, false, String::new());
                 a.sync_taskbar();
                 a.config.save();
             });
@@ -1883,7 +1940,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         let _ = KillTimer(Some(hwnd), CLEAR);
                     }
                     let (found, error) = taskbar::background_report();
-                    if a.config.fade > 0 && (found == 0 || error != 0) {
+                    let wanted = a.config.fade > 0 || a.config.blur || !a.config.colour.is_empty();
+                    if wanted && (found == 0 || error != 0) {
                         config::log(&format!("see-through taskbar: {found} found, error {error:#x}"));
                         a.balloon("This version of Windows does not let Notch change the taskbar background.");
                     }

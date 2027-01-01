@@ -1,6 +1,7 @@
 ﻿//! Settings and notes, stored as plain text in %APPDATA%\Synorama.
 use crate::keys::{self, Key};
 use crate::library::{self, Server};
+use crate::themes::THEMES;
 use std::{fs, path::PathBuf};
 
 pub const WIDGETS: usize = 4;
@@ -14,7 +15,7 @@ pub struct Config {
     pub engine: String,
     /// How see-through the taskbar is, and what its settings were before Synorama.
     pub fade: usize,
-    /// Blurs what is behind the taskbar, and gives it a colour: "", "accent" or "RRGGBB".
+    /// Blurs what is behind the taskbar, and gives it a colour: "", "accent", "theme" or "RRGGBB".
     pub blur: bool,
     pub colour: String,
     /// Only while no window fills the screen.
@@ -41,9 +42,10 @@ pub struct Config {
     pub episodes: String,
     /// Say when a download is ready.
     pub ready: bool,
-    /// 0 = dark, 1 = light, 2 = as Windows
+    /// A number in themes.rs, and whether the built-in wallpapers take its colours.
     pub theme: usize,
-    /// "" = from the cover, "accent" = as Windows, or "RRGGBB"
+    pub paint: bool,
+    /// "" = from the cover, "accent" = as Windows, "theme", or "RRGGBB"
     pub accent: String,
     pub size: usize,
     /// The calendar link, encrypted. Whoever has the link can read the calendar.
@@ -103,6 +105,7 @@ impl Config {
             episodes: "all".into(),
             ready: true,
             theme: 0,
+            paint: true,
             accent: String::new(),
             size: 1,
             calendar: String::new(),
@@ -140,7 +143,8 @@ impl Config {
                 "key_clipboard" => c.keys[keys::CLIPBOARD] = Key::load(value),
                 "episodes" => c.episodes = value.to_string(),
                 "ready" => c.ready = value == "1",
-                "theme" => c.theme = value.parse().unwrap_or(0).min(2),
+                "theme" => c.theme = value.parse().unwrap_or(0).min(THEMES.len() - 1),
+                "paint" => c.paint = value == "1",
                 "accent" => c.accent = value.to_string(),
                 "size" => c.size = value.parse().unwrap_or(1).min(ISLAND.len() - 1),
                 "calendar" => c.calendar = value.to_string(),
@@ -187,7 +191,7 @@ impl Config {
         out += &format!("engine={}\nfade={}\nfade_desktop={}\ntaskbar={}\n", self.engine, self.fade, self.fade_desktop as u8, self.taskbar.0);
         out += &format!("blur={}\ncolour={}\n", self.blur as u8, self.colour);
         out += &format!("episodes={}\nready={}\n", self.episodes, self.ready as u8);
-        out += &format!("theme={}\naccent={}\nsize={}\ncalendar={}\nremind={}\n", self.theme, self.accent, self.size, self.calendar, self.remind as u8);
+        out += &format!("theme={}\npaint={}\naccent={}\nsize={}\ncalendar={}\nremind={}\n", self.theme, self.paint as u8, self.accent, self.size, self.calendar, self.remind as u8);
         out += &format!("updates={}\nchecked={}\ntold={}\nwelcomed={}\n", self.updates as u8, self.checked, self.told, self.welcomed as u8);
         for (name, s) in library::NAMES.iter().zip(&self.servers).filter(|(_, s)| s.used()) {
             let name = name.to_lowercase();

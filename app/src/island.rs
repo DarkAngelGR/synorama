@@ -7,6 +7,7 @@ use crate::library::View;
 use crate::mixer::Notice;
 use crate::pages::{self, Extras, Look, Page, TABS};
 use crate::system::{self, Media, Stats};
+use crate::themes;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::SYSTEMTIME;
 
@@ -266,7 +267,7 @@ impl Island {
         let radius = if self.h < 44.0 { self.h / 2.0 } else { 32.0 };
         // An invisible strip up to the screen edge, so flicking the mouse to the top finds the pill.
         p.round(Rect::new(body.x, 0.0, body.w, TOP + 2.0), 0.0, rgba(0x000000, 0.005));
-        p.round(body, radius, rgba(pick(0x000000, 0xf7f7f9), 1.0));
+        p.round(body, radius, rgba(themes::now().pill, 1.0));
         p.clip(body);
         let time = format!("{:02}:{:02}", now.wHour, now.wMinute);
         let white = rgba(0xffffff, 1.0);
@@ -279,7 +280,9 @@ impl Island {
                 // Gently breathes while the music plays. Not when closed, where only the bars are redrawn.
                 let pulse = if media.playing && mode == Mode::Open { 0.05 * (seconds * 1.6).sin() } else { 0.0 };
                 p.wash(blur, body, radius, 0.72 + pulse);
-                let (shade, top, bottom) = if light() { (0xffffff, 0.74, 0.86) } else { (0x000000, 0.22, 0.68) };
+                let (shade, top, bottom) = if light() { (themes::now().card[0], 0.74, 0.86) } else { (themes::now().pill, 0.22, 0.68) };
+                // Only a hint of the cover is left when the theme decides the colours.
+                let (top, bottom) = if media.themed { (0.84, 0.90) } else { (top, bottom) };
                 p.gradient(body, radius, rgba(shade, top), rgba(shade, bottom));
             }
         }

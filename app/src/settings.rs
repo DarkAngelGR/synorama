@@ -5,7 +5,9 @@ use crate::engine::{self, Browser};
 use crate::keys::{self, Key};
 use crate::library::{self, Library, Link};
 use crate::install;
+use crate::scenes::Palette;
 use crate::taskbar;
+use crate::themes::{self, Theme, THEMES};
 use crate::{with_app, App, WM_MOUSE_LEFT};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -29,6 +31,7 @@ const ROW: f32 = 50.0;
 const TOP: f32 = 62.0;
 const TILE: (f32, f32) = (136.0, 76.0);
 /// Wallpaper Engine's wallpapers.
+const SWATCH: (f32, f32) = (76.0, 42.0);
 const SMALL: (f32, f32) = (98.0, 74.0);
 const ACROSS: usize = 4;
 const DOWN: usize = 3;
@@ -64,9 +67,11 @@ pub mod id {
     pub const ONLY_DESKTOP: usize = 413;
     pub const BLUR: usize = 414;
     pub const COLOUR: usize = 415;
-    pub const THEME: usize = 500;
+    pub const THEME: usize = 530;
     pub const ACCENT: usize = 501;
     pub const SIZE: usize = 502;
+    pub const PAINT: usize = 503;
+    pub const PAINT_BAR: usize = 504;
     pub const CALENDAR: usize = 510;
     pub const REMIND: usize = 511;
     pub const UPDATES: usize = 520;
@@ -90,6 +95,8 @@ enum Kind {
     Switch(bool),
     Button(String),
     Tile(u32, bool),
+    /// A theme. True if it is the one in use.
+    Theme(usize, bool),
     /// One of Wallpaper Engine's. True if it is showing.
     Small(bool),
 }
@@ -142,11 +149,9 @@ const QUESTIONS: [(&str, &str); 5] = [
     ("Clipboard history", "Keeps text you copy in memory until you quit. Never saved, never sent"),
     ("Tell me about new versions", "Asks GitHub once a day. Nothing is installed by itself"),
 ];
-pub const THEMES: [&str; 3] = ["Dark", "Light", "Same as Windows"];
-
 /// The same ready-made colours as the taskbar, but the first one is the song's.
 pub fn accent_name(saved: &str) -> String {
-    if saved.is_empty() { "From the cover".into() } else { taskbar::colour_name(saved) }
+    if saved.is_empty() { "Album cover".into() } else { taskbar::colour_name(saved) }
 }
 
 pub struct Facts<'a> {
@@ -219,9 +224,10 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
             add(Hit::Command(id::LOW_FPS), "Lower frame rate", "Half as many frames, for less processor use", switch(c.low_fps));
         }
         LOOK => {
-            add(Hit::Command(id::THEME), "Theme", "The island, widgets and windows", button(THEMES[c.theme.min(2)]));
-            add(Hit::Command(id::ACCENT), "Accent color", "For buttons and bars", button(&accent_name(&c.accent)));
+            add(Hit::Command(id::ACCENT), "Island colors", "", button(&accent_name(&c.accent)));
             add(Hit::Command(id::SIZE), "Island size", "", button(crate::config::ISLAND[c.size.min(2)].0));
+            add(Hit::Command(id::PAINT), "Color wallpapers", "", switch(c.paint));
+            add(Hit::Command(id::PAINT_BAR), "Color the taskbar", "", switch(c.colour == "theme"));
         }
         3 => {
             for (i, name) in crate::widgets::NAMES.iter().enumerate() {
@@ -330,6 +336,19 @@ fn items(view: &View, facts: &Facts) -> Vec<Item> {
         }
         return out;
     }
+    if view.section == LOOK {
+        for (i, t) in THEMES.iter().enumerate() {
+            let area = Rect::new(X + (i % 5) as f32 * (INNER - SWATCH.0) / 4.0, TOP + (i / 5) as f32 * 64.0, SWATCH.0, SWATCH.1);
+            out.push(Item { hit: Hit::Command(id::THEME + i), area, label: t.name.into(), note: String::new(), kind: Kind::Theme(i, c.theme == i) });
+        }
+        // Two long rows, then the two switches side by side.
+        let half = (INNER - 8.0) / 2.0;
+        for (i, (hit, label, note, kind)) in rows.into_iter().enumerate() {
+            let (x, w) = [(X, INNER), (X, INNER), (X, half), (X + half + 8.0, half)][i];
+            out.push(Item { hit, area: Rect::new(x, TOP + 198.0 + i.min(2) as f32 * 47.0, w, 42.0), label: label.into(), note, kind });
+        }
+        return out;
+    }
     let mut down = 0.0;
     if view.section == WALLPAPER {
         for (i, label) in crate::wallpaper::NAMES.iter().enumerate() {
@@ -351,7 +370,7 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
     p.offset(MARGIN, MARGIN);
     let all = Rect::new(0.0, 0.0, W, H);
     p.shadow(all, 20.0, MARGIN as i32 - 3);
-    p.gradient(all, 20.0, rgba(pick(0x232328, 0xfbfbfd), 1.0), rgba(pick(0x151518, 0xf0f0f4), 1.0));
+    p.gradient(all, 20.0, rgba(themes::now().window[0], 1.0), rgba(themes::now().window[1], 1.0));
     p.outline(Rect::new(0.5, 0.5, W - 1.0, H - 1.0), 20.0, rgba(0xffffff, 0.13));
     if view.welcome.is_some() {
         p.text("Welcome to Synorama", Rect::new(26.0, 18.0, 400.0, 30.0), 20.0, true, white, Align::Left, TEXT, false);
@@ -408,6 +427,16 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                 }
                 p.text(&item.label, Rect::new(r.x, r.y + r.h + 4.0, r.w, 20.0), 12.0, on, if on { white } else { soft }, Align::Center, TEXT, false);
             }
+            (_, Kind::Theme(i, on)) => {
+                swatch(p, r, i);
+                if on {
+                    p.outline(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0), 12.0, accent);
+                    p.outline(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), 11.0, accent);
+                } else {
+                    p.outline(r, 10.0, rgba(0xffffff, if hot { 0.5 } else { 0.16 }));
+                }
+                p.text(&item.label, Rect::new(r.x - 6.0, r.y + r.h + 2.0, r.w + 12.0, 17.0), 11.0, on, if on || hot { white } else { soft }, Align::Center, TEXT, false);
+            }
             (Hit::Project(i), Kind::Small(on)) => {
                 match browser.and_then(|b| b.pictures.get(&i)) {
                     Some(picture) => p.art(Some(picture), r, 10.0),
@@ -451,7 +480,7 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
                         }
                         p.text(&text, Rect::new(b.x + 8.0, b.y, b.w - 16.0, b.h), 12.5, true, white, Align::Center, TEXT, false);
                     }
-                    Kind::Tile(..) | Kind::Small(_) => {}
+                    Kind::Tile(..) | Kind::Small(_) | Kind::Theme(..) => {}
                 }
             }
         }
@@ -474,7 +503,8 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
         }
     }
     if view.section == LOOK {
-        p.text("The accent color normally follows the cover of the song.", Rect::new(X + 2.0, row(3).y, INNER, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
+        let line = if c_see_through(facts.config) { "Wallpapers: the built-in ones. See-through sets how strong the taskbar is." } else { "Wallpapers: only the built-in ones, not videos or Wallpaper Engine." };
+        p.text(line, Rect::new(X + 2.0, TOP + 340.0, INNER, 18.0), 11.5, false, soft, Align::Left, TEXT, false);
     }
     if view.section == TASKBAR {
         for (i, line) in ["See-through also sets how strong the color is.", "Solid over apps: the normal look while a window is maximized."].iter().enumerate() {
@@ -492,8 +522,44 @@ pub fn draw(p: &Painter, view: &View, facts: &Facts) {
     p.offset(0.0, 0.0);
 }
 
+fn c_see_through(c: &Config) -> bool {
+    c.colour == "theme" && c.fade > 0
+}
+
+/// A small desktop in the colours of a theme: an island with its music bars, and a card.
+fn swatch(p: &Painter, r: Rect, i: usize) {
+    let part = |t: &Theme, flat: bool| {
+        // The painter would give white and grey the colours of the theme in use, so these avoid them.
+        let solid = |c: u32| rgba(if c == 0xffffff { ALWAYS_WHITE } else if c == 0x8e8e93 { 0x8e8e94 } else { c }, 1.0);
+        match &t.scene {
+            Some(s) if !flat => p.gradient(r, 10.0, rgba(s.waves[3], 1.0), rgba(s.waves[1], 1.0)),
+            _ => p.gradient(r, 10.0, rgba(t.card[0], 1.0), rgba(t.card[1], 1.0)),
+        }
+        let pill = Rect::new(r.x + 19.0, r.y + 5.0, 38.0, 11.0);
+        p.round(pill, 5.5, solid(t.pill));
+        p.round(Rect::new(pill.x + 6.0, pill.y + 4.5, 13.0, 2.0), 1.0, solid(t.text));
+        for (n, h) in [5.0, 3.0, 6.0].into_iter().enumerate() {
+            p.round(Rect::new(pill.x + 25.0 + n as f32 * 3.0, pill.y + 5.5 - h / 2.0, 2.0, h), 1.0, solid(t.accent));
+        }
+        let card = Rect::new(r.x + 8.0, r.y + 21.0, r.w - 16.0, 15.0);
+        p.round(card, 5.0, solid(t.window[1]));
+        p.round(Rect::new(card.x + 6.0, card.y + 4.0, 24.0, 2.5), 1.2, solid(t.text));
+        p.round(Rect::new(card.x + 6.0, card.y + 8.5, 15.0, 2.5), 1.2, solid(t.soft));
+        p.circle(card.x + card.w - 9.0, card.y + 7.5, 4.0, solid(t.accent));
+    };
+    if i != themes::AS_WINDOWS {
+        return part(&THEMES[i], false);
+    }
+    // Half of each.
+    for (side, t) in [&THEMES[1], &THEMES[0]].into_iter().enumerate() {
+        p.clip(Rect::new(r.x + side as f32 * r.w / 2.0, r.y, r.w / 2.0, r.h));
+        part(t, true);
+        p.unclip();
+    }
+}
+
 /// One picture of each built-in wallpaper, drawn at the size it is shown.
-pub fn stills(f: &Factories, scale: f32) -> Vec<Option<IWICBitmapSource>> {
+pub fn stills(f: &Factories, scale: f32, palette: &'static Palette) -> Vec<Option<IWICBitmapSource>> {
     let (w, h) = ((TILE.0 * scale).round() as i32, (TILE.1 * scale).round() as i32);
     (0..4)
         .map(|choice| {
@@ -502,7 +568,7 @@ pub fn stills(f: &Factories, scale: f32) -> Vec<Option<IWICBitmapSource>> {
             }
             // Drawn larger and averaged down, so the stars stay small.
             const TIMES: i32 = 4;
-            let large = crate::scenes::still(choice, w * TIMES, h * TIMES);
+            let large = crate::scenes::still(choice, w * TIMES, h * TIMES, palette);
             let pixels: Vec<u8> = (0..w * h)
                 .flat_map(|i| {
                     let (x, y) = (i % w * TIMES, i / w * TIMES);
@@ -557,7 +623,7 @@ pub fn open() {
         let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("SynoramaSettings"), w!("Synorama settings"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, x, y, w, h, None, None, None, None) else { return };
         let made = with_app(|a| {
             let surface = Surface::new(&a.f, w, h, scale).ok()?;
-            a.settings = Some(Window { hwnd, surface, view: View { stills: stills(&a.f, scale), ..Default::default() } });
+            a.settings = Some(Window { hwnd, surface, view: View { stills: stills(&a.f, scale, a.palette()), ..Default::default() } });
             a.paint_settings();
             Some(())
         });
@@ -879,8 +945,9 @@ mod tests {
             }
         }
         // Everything the old tray menu could do is still reachable.
-        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 413, 414, 415, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325, 500, 501, 502, 510, 511, 520, 521] {
+        for id in [100, 101, 102, 103, 104, 105, 110, 111, 401, 402, 403, 404, 405, 406, 407, 410, 411, 412, 413, 414, 415, 200, 201, 202, 203, 210, 211, 300, 302, 303, 304, 305, 306, 307, 308, 320, 321, 322, 323, 324, 325, 501, 502, 503, 504, 510, 511, 520, 521] {
             assert!(seen.contains(&id), "{id} is missing");
         }
+        assert!((0..THEMES.len()).all(|i| seen.contains(&(id::THEME + i))));
     }
 }

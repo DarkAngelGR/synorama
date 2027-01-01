@@ -8,6 +8,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
     "--remap-path-prefix=$cargoHome=cargo"
     "--remap-path-prefix=$PSScriptRoot=app"
 ) -join [char]0x1f
+if (!(Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'cargo was not found' }
 # Cargo writes its progress where errors go; only its exit code counts.
 $ErrorActionPreference = 'Continue'
 cargo build --release --locked --manifest-path "$PSScriptRoot\Cargo.toml"

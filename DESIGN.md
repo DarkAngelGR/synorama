@@ -16,7 +16,9 @@ Native Rust was chosen.
 - Settings window (from the tray menu, or by starting Synorama again).
 - Media page: downloads, requests and upcoming releases from Radarr and Sonarr.
 - Calendar: events from a private .ics link, on their own page, the calendar widget and ten minutes before they start.
-- Look: everything is written for the dark look; `draw.rs` turns white into ink for the light one.
+- Look: one table in `themes.rs` holds every theme. Everything is written for the plain dark look; `draw.rs` swaps in the theme's
+  text colours, and the cards, windows, built-in wallpapers and (if chosen) the taskbar take theirs from the table. A test checks
+  that each theme can be read. New themes go at the end, because the choice is saved by number.
 - Installing: the program copies itself to `%LOCALAPPDATA%\Programs\Synorama`, and removes itself with `--uninstall`.
 - Two shortcuts: open the island, open clipboard history and paste from it. Registered with Windows, never
   a keyboard hook, and released during games and full screen.

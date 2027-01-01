@@ -28,6 +28,7 @@ mod shelf;
 mod shrink;
 mod system;
 mod taskbar;
+mod themes;
 mod town;
 mod web;
 mod wallpaper;
@@ -136,6 +137,8 @@ struct Back {
 
 struct App {
     f: Factories,
+    /// The wallpaper colours last used.
+    painted: &'static scenes::Palette,
     scale: f32,
     screen: (i32, i32),
     config: Config,
@@ -343,7 +346,8 @@ impl App {
 
     fn sync_taskbar(&self) {
         let c = &self.config;
-        let look = taskbar::Look { level: c.fade, colour: taskbar::colour_value(&c.colour), blur: c.blur };
+        let colour = if c.colour == "theme" { Some(themes::now().bar(system::windows_is_light(true))) } else { taskbar::colour_value(&c.colour) };
+        let look = taskbar::Look { level: c.fade, colour, blur: c.blur };
         taskbar::background(Some(look).filter(|_| !(c.fade_desktop && self.covered)));
     }
 
@@ -649,7 +653,7 @@ impl App {
                 }
                 return;
             };
-            match Wallpaper::new(choice, &video, self.screen.0, self.screen.1) {
+            match Wallpaper::new(choice, &video, self.screen.0, self.screen.1, self.palette()) {
                 Ok(mut w) => {
                     w.frame(0.0);
                     w.set_paused(self.covered);
@@ -686,17 +690,31 @@ impl App {
 
     /// Takes the theme and accent colour from the settings, and from Windows where they say so.
     fn use_look(&mut self) {
-        let light = match self.config.theme {
-            0 => false,
-            1 => true,
-            _ => system::windows_is_light(),
-        };
-        draw::set_light(light);
+        themes::choose(self.config.theme, || system::windows_is_light(false));
         self.media.chosen = taskbar::colour_value(&self.config.accent);
+        self.media.themed = self.config.accent == "theme";
+    }
+
+    /// The colours for the built-in wallpapers.
+    fn palette(&self) -> &'static scenes::Palette {
+        themes::now().scene.as_ref().filter(|_| self.config.paint).unwrap_or(&scenes::USUAL)
     }
 
     fn look_changed(&mut self) {
         self.use_look();
+        let palette = self.palette();
+        if !std::ptr::eq(palette, self.painted) {
+            self.painted = palette;
+            if let Some(w) = &mut self.wallpaper {
+                w.recolour(palette);
+            }
+            if let Some(s) = &mut self.settings {
+                s.view.stills = settings::stills(&self.f, self.scale, palette);
+            }
+        }
+        if matches!(self.config.colour.as_str(), "theme" | "accent") {
+            self.sync_taskbar();
+        }
         self.paint_island();
         self.paint_widgets();
         self.paint_settings();
@@ -1906,18 +1924,38 @@ fn command(owner: HWND, chosen: usize) {
                 install_here(main, starts_with_windows());
             }
         }
-        id::THEME | id::SIZE => {
-            let now = with_app(|a| if chosen == id::THEME { a.config.theme } else { a.config.size }).unwrap_or(0);
-            let names: Vec<&str> = if chosen == id::THEME { settings::THEMES.to_vec() } else { config::ISLAND.iter().map(|s| s.0).collect() };
-            let entries = names.iter().enumerate().map(|(i, n)| (n.to_string(), i == now)).collect();
+        id::THEME..=549 if chosen - id::THEME < themes::THEMES.len() => {
+            with_app(|a| {
+                a.config.theme = chosen - id::THEME;
+                a.config.save();
+                a.look_changed();
+            });
+        }
+        id::PAINT => {
+            with_app(|a| {
+                a.config.paint = !a.config.paint;
+                a.config.save();
+                a.look_changed();
+            });
+        }
+        id::PAINT_BAR => {
+            with_app(|a| {
+                let on = a.config.colour != "theme";
+                // At "Clear" there would be nothing to see of it.
+                if on && a.config.fade == 3 {
+                    a.config.fade = 2;
+                }
+                a.config.colour = if on { "theme".into() } else { String::new() };
+                a.taskbar_changed();
+            });
+        }
+        id::SIZE => {
+            let now = with_app(|a| a.config.size).unwrap_or(0);
+            let entries = config::ISLAND.iter().enumerate().map(|(i, s)| (s.0.to_string(), i == now)).collect();
             let Some((_, i)) = choose(owner, &[("", entries)]) else { return };
             with_app(|a| {
-                if chosen == id::THEME {
-                    a.config.theme = i;
-                } else {
-                    a.config.size = i;
-                    a.relayout();
-                }
+                a.config.size = i;
+                a.relayout();
                 a.config.save();
                 a.look_changed();
             });
@@ -2133,7 +2171,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     unsafe {
                         let _ = KillTimer(Some(hwnd), LOOK);
                     }
-                    if a.config.theme == 2 || a.config.accent == "accent" {
+                    if a.config.theme == themes::AS_WINDOWS || a.config.accent == "accent" || matches!(a.config.colour.as_str(), "theme" | "accent") {
                         a.look_changed();
                     }
                 }
@@ -2381,7 +2419,7 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
     island.keys = false;
     let mut config = Config::load(1920, 1.0);
     config.town = "Paris, France|0|0".into();
-    let stills = settings::stills(&f, 1.0);
+    let stills = settings::stills(&f, 1.0, themes::now().scene.as_ref().unwrap_or(&scenes::USUAL));
     for section in 0..settings::SECTIONS.len() {
         let capturing = (section == settings::SHORTCUTS).then_some(1);
         let view = settings::View { section, capturing, hover: Some(settings::Hit::Section(1)), stills: stills.clone(), ..Default::default() };
@@ -2521,7 +2559,9 @@ fn run() -> Result<()> {
         }
         if first.as_deref() == Some("--snapshot") {
             let folder = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
-            draw::set_light(args.next().as_deref() == Some("light"));
+            // By name, for example: --snapshot folder Forest
+            let name = args.next().unwrap_or_default();
+            themes::choose(themes::THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(&name)).unwrap_or(0), || false);
             return snapshot(&folder);
         }
 
@@ -2671,8 +2711,10 @@ fn run() -> Result<()> {
             settings: None,
             installed: install::is_this(),
             offers_page: false.into(),
+            painted: &scenes::USUAL,
         };
         app.use_look();
+        app.painted = app.palette();
         app.island.settle(&app.media);
         app.paint_island();
         let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);

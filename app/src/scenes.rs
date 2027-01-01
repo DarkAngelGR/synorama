@@ -9,6 +9,21 @@ pub static REDRAW: AtomicBool = AtomicBool::new(false);
 
 type Color = [f32; 3]; // red, green, blue, 0..255
 
+/// What a theme changes about the scenes.
+pub struct Palette {
+    /// Behind the waves, top and bottom, and the four waves from back to front.
+    pub sky: [u32; 2],
+    pub waves: [u32; 4],
+    /// Behind stars and northern lights, and the colours of the lights.
+    pub night: [u32; 2],
+    pub glow: [u32; 3],
+    /// How much of the glow the stars take on.
+    pub tint: f32,
+}
+
+/// The colours the scenes were made with.
+pub static USUAL: Palette = Palette { sky: [0x0a0c20, 0x1c1640], waves: [0x5c3496, 0xaa408a, 0xd65c5c, 0x264a98], night: [0x000004, 0x0b0b22], glow: [0x1fd6a0, 0x2aa8d8, 0x7b5cd6], tint: 0.0 };
+
 fn color(rgb: u32) -> Color {
     [(rgb >> 16 & 255) as f32, (rgb >> 8 & 255) as f32, (rgb & 255) as f32]
 }
@@ -125,8 +140,8 @@ pub struct Scene {
 }
 
 /// A single picture, for choosing a wallpaper.
-pub fn still(choice: u32, w: i32, h: i32) -> Vec<u32> {
-    let mut scene = Scene::with(Output::Memory(vec![0; (w * h) as usize], w), choice, w, h);
+pub fn still(choice: u32, w: i32, h: i32, palette: &'static Palette) -> Vec<u32> {
+    let mut scene = Scene::with(Output::Memory(vec![0; (w * h) as usize], w), choice, w, h, palette);
     scene.frame(9.0);
     match scene.output {
         Output::Memory(pixels, _) => pixels,
@@ -141,17 +156,27 @@ enum Kind {
 }
 
 impl Scene {
-    pub fn new(hwnd: HWND, choice: u32, w: i32, h: i32) -> Scene {
-        Scene::with(Output::Window(hwnd, HDC::default()), choice, w, h)
+    pub fn new(hwnd: HWND, choice: u32, w: i32, h: i32, palette: &'static Palette) -> Scene {
+        Scene::with(Output::Window(hwnd, HDC::default()), choice, w, h, palette)
     }
 
-    fn with(output: Output, choice: u32, w: i32, h: i32) -> Scene {
+    fn with(output: Output, choice: u32, w: i32, h: i32, palette: &'static Palette) -> Scene {
         let kind = match choice {
-            1 => Kind::Waves(Waves::new(w)),
-            2 => Kind::Aurora(Box::new(Aurora::new(w, h))),
-            _ => Kind::Stars(Stars::new()),
+            1 => Kind::Waves(Waves::new(w, palette)),
+            2 => Kind::Aurora(Box::new(Aurora::new(w, h, palette))),
+            _ => Kind::Stars(Stars::new(palette)),
         };
         Scene { output, w, h, time: 0.0, fresh: true, pixels: Vec::new(), kind }
+    }
+
+    /// Takes other colours and goes on from the same moment.
+    pub fn recolour(&mut self, palette: &'static Palette) {
+        match &mut self.kind {
+            Kind::Waves(s) => s.palette = palette,
+            Kind::Aurora(s) => s.palette = palette,
+            Kind::Stars(s) => *s = Stars::new(palette),
+        }
+        self.fresh = true;
     }
 
     /// Milliseconds between frames. Aurora drifts so slowly that fewer are enough.
@@ -229,22 +254,25 @@ struct Waves {
     /// Height of each curve in every column, as last drawn.
     drawn: [Vec<f32>; 4],
     now: [Vec<f32>; 4],
+    palette: &'static Palette,
 }
 
-const WAVES: [(u32, f32); 4] = [(0x5c3496, 0.9), (0xaa408a, 0.9), (0xd65c5c, 0.9), (0x264a98, 0.95)];
+/// How solid each wave is.
+const SOLID: [f32; 4] = [0.9, 0.9, 0.9, 0.95];
 const PIECE: usize = 64;
 
 impl Waves {
-    fn new(w: i32) -> Waves {
+    fn new(w: i32, palette: &'static Palette) -> Waves {
         let empty = || std::array::from_fn(|_| vec![0.0; w as usize]);
-        Waves { drawn: empty(), now: empty() }
+        Waves { drawn: empty(), now: empty(), palette }
     }
 
     /// `top` is the first row of the strip in `pixels`.
     fn fill(&self, pixels: &mut [u32], top: i32, a: Area, w: i32, h: i32) {
-        let colors = WAVES.map(|(c, strength)| (color(c), strength));
+        let colors: [(Color, f32); 4] = std::array::from_fn(|k| (color(self.palette.waves[k]), SOLID[k]));
+        let sky = self.palette.sky.map(color);
         for y in a.y..a.y + a.h {
-            let back = mix(color(0x0a0c20), color(0x1c1640), (y as f32 + 0.5) / h as f32);
+            let back = mix(sky[0], sky[1], (y as f32 + 0.5) / h as f32);
             let from = ((y - top) * w + a.x) as usize;
             for (x, p) in (a.x..).zip(&mut pixels[from..from + a.w as usize]) {
                 let mut c = back;
@@ -312,10 +340,11 @@ struct Star {
 
 struct Stars {
     all: Vec<Star>,
+    night: [Color; 2],
 }
 
 impl Stars {
-    fn new() -> Stars {
+    fn new(palette: &Palette) -> Stars {
         // A small fixed pseudo-random sequence keeps each star in its lane.
         let mut seed = 0x2545_f491u32;
         let mut random = move || {
@@ -326,14 +355,15 @@ impl Stars {
         };
         let star = |_| {
             let (x, y, depth) = (random(), random(), random());
-            let tint = match (y * 977.0) as u32 % 5 {
+            let which = (y * 977.0) as u32 % 5;
+            let tint = match which {
                 0 => 0xffe2c4,
                 1 => 0xbfd4ff,
                 _ => 0xeef1ff,
             };
-            Star { x, y, depth, color: color(tint), at: 0.0, shine: 0.0, area: Area { x: 0, y: 0, w: 0, h: 0 } }
+            Star { x, y, depth, color: mix(color(tint), color(palette.glow[which as usize % 3]), palette.tint), at: 0.0, shine: 0.0, area: Area { x: 0, y: 0, w: 0, h: 0 } }
         };
-        Stars { all: (0..260).map(star).collect() }
+        Stars { all: (0..260).map(star).collect(), night: palette.night.map(color) }
     }
 
     fn fill(&self, pixels: &mut [u32], top: i32, a: Area, w: i32, h: i32, near: &mut Vec<usize>) {
@@ -343,7 +373,7 @@ impl Stars {
             b.x < a.x + a.w && a.x < b.x + b.w && b.y < a.y + a.h && a.y < b.y + b.h
         }));
         for y in a.y..a.y + a.h {
-            let back = mix(color(0x000004), color(0x0b0b22), (y as f32 + 0.5) / h as f32);
+            let back = mix(self.night[0], self.night[1], (y as f32 + 0.5) / h as f32);
             let from = ((y - top) * w + a.x) as usize;
             for (x, p) in (a.x..).zip(&mut pixels[from..from + a.w as usize]) {
                 let mut c = back;
@@ -393,10 +423,9 @@ impl Stars {
 
 /// Worked out at a quarter of the size and enlarged smoothly: everything in it is soft.
 const QUARTER: usize = 4;
-const LIGHTS: [u32; 3] = [0x1fd6a0, 0x2aa8d8, 0x7b5cd6];
-const GROUND: u32 = 0x03080c;
 
 struct Aurora {
+    palette: &'static Palette,
     sw: usize,
     sh: usize,
     /// The small picture, one layer per colour.
@@ -412,12 +441,13 @@ struct Aurora {
 }
 
 impl Aurora {
-    fn new(w: i32, h: i32) -> Aurora {
+    fn new(w: i32, h: i32, palette: &'static Palette) -> Aurora {
         // One extra on each side, so the edges can be smoothed like the rest.
         let (sw, sh) = ((w as usize).div_ceil(QUARTER) + 3, (h as usize).div_ceil(QUARTER) + 2);
         let ground: Vec<f32> = (0..w).map(|x| curve((x as f32 + 0.5) / w as f32, 0.90, 0.035, 5.5, 1.0) * h as f32).collect();
         let lowest = (ground.iter().copied().fold(0.0, f32::max).ceil() as i32 + 1).min(h);
         Aurora {
+            palette,
             sw,
             sh,
             small: std::array::from_fn(|_| vec![0.0; sw * sh]),
@@ -430,19 +460,29 @@ impl Aurora {
         }
     }
 
+    /// The sky from top to bottom, and the ground.
+    fn behind(&self) -> ([Color; 2], Color) {
+        if std::ptr::eq(self.palette, &USUAL) {
+            return ([color(0x020611), color(0x0b1f2a)], color(0x03080c));
+        }
+        let night = self.palette.night.map(color);
+        (night, mix(night[0], [0.0; 3], 0.5))
+    }
+
     fn paint_small(&mut self, w: i32, h: i32, t: f32) {
         let (sw, sh) = (self.sw, self.sh);
         let q = QUARTER as f32;
         let (w, h) = (w as f32, h as f32);
         // Middle of a small pixel, on the real screen.
+        let (back, _) = self.behind();
         let real = |i: usize| (i as f32 - 0.5) * q;
         for y in 0..sh {
-            let back = mix(color(0x020611), color(0x0b1f2a), (real(y) / h).clamp(0.0, 1.0));
+            let back = mix(back[0], back[1], (real(y) / h).clamp(0.0, 1.0));
             for (layer, c) in self.small.iter_mut().zip(back) {
                 layer[y * sw..(y + 1) * sw].fill(c);
             }
         }
-        for ((x, y), light) in [(0.24, 0.40), (0.58, 0.52), (0.82, 0.38)].into_iter().zip(LIGHTS) {
+        for ((x, y), light) in [(0.24, 0.40), (0.58, 0.52), (0.82, 0.38)].into_iter().zip(self.palette.glow) {
             let drift = (t * 0.07 + x * 9.0f32).sin() * 0.06;
             let (cx, cy, reach, light) = ((x + drift) * w, y * h, h * 0.42, color(light));
             for row in 0..sh {
@@ -461,7 +501,7 @@ impl Aurora {
                 }
             }
         }
-        for (i, light) in LIGHTS.into_iter().enumerate() {
+        for (i, light) in self.palette.glow.into_iter().enumerate() {
             let (k, light) = (i as f32, color(light));
             // Six faint curtains of one colour. Their cover is added up first and mixed in once.
             let curtains: [(Vec<f32>, f32, f32); 6] = std::array::from_fn(|l| {
@@ -496,7 +536,7 @@ impl Aurora {
 
     fn frame(&mut self, out: &mut Output, pixels: &mut Vec<u32>, w: i32, h: i32, t: f32, all: bool) {
         self.paint_small(w, h, t);
-        let ground = color(GROUND);
+        let (_, ground) = self.behind();
         pixels.resize((w * STRIP) as usize, 0);
         let mut ready = None;
         for a in strips(w, if all { h } else { self.lowest }) {
@@ -576,7 +616,7 @@ mod tests {
     const SIZE: (i32, i32) = (1000, 563);
 
     fn scene(choice: u32, (w, h): (i32, i32)) -> Scene {
-        Scene::with(Output::Memory(vec![0xff00ff; (w * h) as usize], w), choice, w, h)
+        Scene::with(Output::Memory(vec![0xff00ff; (w * h) as usize], w), choice, w, h, &USUAL)
     }
 
     fn picture(s: &Scene) -> &[u32] {
@@ -600,6 +640,21 @@ mod tests {
             let off = partial.iter().zip(picture(&s)).filter(|(a, b)| a != b).count();
             assert_eq!(off, 0, "scene {choice}");
             assert!(!partial.contains(&0xff00ff), "scene {choice} left a gap");
+        }
+    }
+
+    /// New colours must reach every pixel, and not make the picture jump.
+    #[test]
+    fn new_colours_are_complete() {
+        for theme in &crate::themes::THEMES {
+            let Some(palette) = &theme.scene else { continue };
+            for choice in 1..=3 {
+                let mut s = scene(choice, (320, 180));
+                s.frame(9.0);
+                s.recolour(palette);
+                s.frame(0.0);
+                assert!(picture(&s) == still(choice, 320, 180, palette), "{} {choice}", theme.name);
+            }
         }
     }
 

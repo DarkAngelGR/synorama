@@ -10,7 +10,7 @@ A small Windows 11 app, written in native Rust, that adds an island at the top o
 - **Widgets:** clock and calendar with your next event, now playing, system, quick notes.
 - **Wallpapers:** three built-in animations, your own video, or your Wallpaper Engine library.
 - **Taskbar:** position, alignment, icon size, grouping and more, plus a see-through, blurred or coloured background.
-- **Look:** dark, light or as Windows, your own accent colour, and three island sizes.
+- **Look:** 15 themes that colour the island, widgets and windows, and if you like the built-in wallpapers and the taskbar too. Your own accent colour, and three island sizes.
 - **Movies and TV:** activity, requests and upcoming releases from your own Radarr and Sonarr.
 
 It steps aside in full-screen games, needs no admin rights, and sends nothing anywhere except weather, lyrics and poster look-ups, requests to your own servers and calendar, and a question to GitHub once a day about new versions. Lyrics, clipboard history and new versions are asked about at the first start.
@@ -33,6 +33,8 @@ Drawn by the app itself, with made-up songs, films and notes.
 ![Lyrics, weather, sound, clipboard, calendar, and movies and TV](pictures/pages.png)
 
 ![The light look, with coming events](pictures/light.png)
+
+![One desktop in six themes: Ocean, Ember, Forest, Neon, Sky and Blossom](pictures/themes.png)
 
 | Wallpapers | Taskbar |
 | --- | --- |

@@ -141,9 +141,10 @@ struct Link {
 }
 
 /// Ready-made colours: a name, and what is saved.
-pub const COLOURS: [(&str, &str); 10] = [
+pub const COLOURS: [(&str, &str); 11] = [
     ("None", ""),
     ("Windows color", "accent"),
+    ("Theme color", "theme"),
     ("Black", "000000"),
     ("White", "ffffff"),
     ("Blue", "1e66d0"),
@@ -163,6 +164,9 @@ pub fn colour_value(saved: &str) -> Option<u32> {
     if saved == "accent" {
         // Stored the other way around: 0xAABBGGRR.
         return read(w!("Software\\Microsoft\\Windows\\DWM"), "AccentColor").map(|c| (c & 0xff) << 16 | c & 0xff00 | c >> 16 & 0xff);
+    }
+    if saved == "theme" {
+        return Some(crate::themes::now().accent);
     }
     u32::from_str_radix(saved, 16).ok().filter(|_| saved.len() == 6)
 }

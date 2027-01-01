@@ -4,6 +4,7 @@ use crate::calendar::{self, Agenda};
 use crate::draw::*;
 use crate::island::{clock_time, DAYS, MONTHS};
 use crate::system::{Media, Stats};
+use crate::themes;
 use windows::Win32::Foundation::SYSTEMTIME;
 
 pub const NAMES: [&str; 4] = ["Clock and calendar", "Now playing", "System", "Quick notes"];
@@ -66,7 +67,7 @@ fn days_in(month: u16, year: u16) -> u16 {
 fn card(p: &Painter, w: f32, h: f32) {
     let r = Rect::new(0.0, 0.0, w, h);
     p.shadow(r, 24.0, MARGIN as i32 - 3);
-    p.gradient(r, 24.0, rgba(pick(0x2a2a30, 0xffffff), 0.90), rgba(pick(0x121215, 0xeeeef2), 0.93));
+    p.gradient(r, 24.0, rgba(themes::now().card[0], 0.90), rgba(themes::now().card[1], 0.93));
     p.outline(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 24.0, rgba(0xffffff, 0.11));
 }
 
@@ -116,14 +117,14 @@ fn month(p: &Painter, now: &SYSTEMTIME, agenda: &Agenda) {
         }
         let color = if today { rgba(ALWAYS_WHITE, 1.0) } else { color };
         if slot >= first && slot < first + days && agenda.busy(first_day + (slot - first) as i64) {
-            p.circle(r.x + cell / 2.0, r.y + 2.0 * size - 2.0, 1.7, if today { color } else { rgba(0x0a84ff, 1.0) });
+            p.circle(r.x + cell / 2.0, r.y + 2.0 * size - 2.0, 1.7, if today { color } else { rgba(themes::now().accent, 1.0) });
         }
         p.text(&number.to_string(), r, if size < 14.0 { 11.5 } else { 12.0 }, today, color, Align::Center, TEXT, false);
     }
     if let Some(e) = next {
         let r = Rect::new(14.0, 260.0, 232.0, 32.0);
         p.round(r, 10.0, rgba(0xffffff, 0.07));
-        p.round(Rect::new(r.x + 9.0, r.y + 8.0, 3.0, 16.0), 1.5, rgba(0x0a84ff, 1.0));
+        p.round(Rect::new(r.x + 9.0, r.y + 8.0, 3.0, 16.0), 1.5, rgba(themes::now().accent, 1.0));
         let when = e.when(moment);
         let wide = p.measure(&when, 11.5, false) + 4.0;
         p.text(&when, Rect::new(r.x + r.w - 10.0 - wide, r.y, wide, r.h), 11.5, false, grey, Align::Right, TEXT, false);
@@ -175,7 +176,7 @@ fn system_rings(p: &Painter, stats: &Stats) {
     let white = rgba(0xffffff, 1.0);
     let grey = rgba(GREY, 1.0);
     let used = format!("{:.1} GB", stats.used_gb);
-    let gauges = [(70.0, stats.cpu, "CPU", String::new(), 0x30d158), (190.0, stats.memory, "Memory", used, 0x0a84ff)];
+    let gauges = [(70.0, stats.cpu, "CPU", String::new(), themes::now().second), (190.0, stats.memory, "Memory", used, themes::now().accent)];
     for (x, percent, name, detail, color) in gauges {
         p.ring(x, 56.0, 36.0, 8.0, percent as f32 / 100.0, rgba(color, 1.0));
         p.text(&format!("{percent}%"), Rect::new(x - 34.0, 40.0, 68.0, 32.0), 16.0, true, white, Align::Center, TEXT, false);

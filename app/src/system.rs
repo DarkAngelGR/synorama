@@ -146,6 +146,8 @@ pub struct Media {
     pub blur: Option<IWICBitmapSource>,
     /// The colour the user chose, instead of the one from the cover.
     pub chosen: Option<u32>,
+    /// The theme's colour was chosen, so the cover keeps to its own place.
+    pub themed: bool,
 }
 
 impl Media {
@@ -203,12 +205,13 @@ impl Media {
             art: None,
             blur: None,
             chosen: None,
+            themed: false,
         }
     }
 
     /// A song that does not exist, for pictures.
     pub fn sample(f: &Factories) -> Media {
-        let art: Vec<u8> = crate::scenes::still(1, ART as i32, ART as i32).iter().flat_map(|p| (p | 255 << 24).to_le_bytes()).collect();
+        let art: Vec<u8> = crate::scenes::still(1, ART as i32, ART as i32, &crate::scenes::USUAL).iter().flat_map(|p| (p | 255 << 24).to_le_bytes()).collect();
         let step = ART / BLUR;
         let blur = (0..BLUR * BLUR).flat_map(|i| {
             let at = ((i / BLUR * step * ART + i % BLUR * step) * 4) as usize;
@@ -216,7 +219,7 @@ impl Media {
         });
         let (accent, blur) = (accent_of(&art), blur.collect());
         let new = Snapshot { version: 1, art_version: 1, title: "Harbour Lights".into(), artist: "The Night Trains".into(), playing: true, length: 214.0, position: 83.0, art: Some(Arc::new(art)), blur: Some(Arc::new(blur)), accent, ..Default::default() };
-        let mut media = Media { shared: Arc::new(Mutex::new(new)), commands: channel().0, seen: Snapshot::default(), title: String::new(), artist: String::new(), playing: false, length: 0.0, art: None, blur: None, chosen: None };
+        let mut media = Media { shared: Arc::new(Mutex::new(new)), commands: channel().0, seen: Snapshot::default(), title: String::new(), artist: String::new(), playing: false, length: 0.0, art: None, blur: None, chosen: None, themed: false };
         media.refresh(f);
         media
     }
@@ -226,7 +229,7 @@ impl Media {
     }
 
     pub fn accent(&self) -> u32 {
-        crate::draw::readable(self.chosen.or(self.seen.accent).unwrap_or(0x0a84ff), crate::draw::light())
+        crate::draw::readable(self.chosen.or(self.seen.accent).unwrap_or(crate::themes::now().accent), crate::draw::light())
     }
 
     pub fn position(&self) -> f64 {
@@ -533,9 +536,10 @@ pub fn screen_state() -> (bool, bool) {
 }
 
 /// The look chosen in Windows' own settings.
-pub fn windows_is_light() -> bool {
+/// What Windows' settings say: for apps, or for the taskbar.
+pub fn windows_is_light(taskbar: bool) -> bool {
     use windows::Win32::System::Registry::*;
     let (mut value, mut size) = (0u32, 4u32);
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size)).is_ok() && value == 1 }
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, key, if taskbar { w!("SystemUsesLightTheme") } else { w!("AppsUseLightTheme") }, RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size)).is_ok() && value == 1 }
 }

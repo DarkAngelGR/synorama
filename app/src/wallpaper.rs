@@ -1,6 +1,6 @@
 //! Live wallpaper: a window placed behind the desktop icons.
 use crate::config;
-use crate::scenes::{self, Scene};
+use crate::scenes::{self, Palette, Scene};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -103,9 +103,9 @@ fn desktop_window(width: i32, height: i32) -> Result<HWND> {
 }
 
 impl Wallpaper {
-    pub fn new(choice: u32, video: &str, width: i32, height: i32) -> Result<Wallpaper> {
+    pub fn new(choice: u32, video: &str, width: i32, height: i32, palette: &'static Palette) -> Result<Wallpaper> {
         let hwnd = desktop_window(width, height)?;
-        let content = Self::content(hwnd, choice, video, width, height);
+        let content = Self::content(hwnd, choice, video, width, height, palette);
         match content {
             Ok(content) => Ok(Wallpaper { hwnd, content, paused: false }),
             Err(e) => {
@@ -117,7 +117,7 @@ impl Wallpaper {
         }
     }
 
-    fn content(hwnd: HWND, choice: u32, video: &str, width: i32, height: i32) -> Result<Content> {
+    fn content(hwnd: HWND, choice: u32, video: &str, width: i32, height: i32, palette: &'static Palette) -> Result<Content> {
         unsafe {
             if choice == 4 {
                 if !std::path::Path::new(video).is_file() {
@@ -144,7 +144,7 @@ impl Wallpaper {
                 engine.SetSource(&BSTR::from(video))?;
                 return Ok(Content::Video(engine));
             }
-            Ok(Content::Scene(Scene::new(hwnd, choice, width, height)))
+            Ok(Content::Scene(Scene::new(hwnd, choice, width, height, palette)))
         }
     }
 
@@ -177,6 +177,14 @@ impl Wallpaper {
                     let _ = engine.Play();
                 }
             }
+        }
+    }
+
+    /// Other colours for a built-in scene, shown at once even while it stands still.
+    pub fn recolour(&mut self, palette: &'static Palette) {
+        if let Content::Scene(s) = &mut self.content {
+            s.recolour(palette);
+            s.frame(0.0);
         }
     }
 
@@ -225,7 +233,7 @@ mod live {
         };
         let cores = std::thread::available_parallelism().unwrap().get() as f64;
         for choice in 1..=3 {
-            let mut w = Wallpaper::new(choice, "", 1920, 1080).unwrap();
+            let mut w = Wallpaper::new(choice, "", 1920, 1080, &scenes::USUAL).unwrap();
             let (wait, began, before, mut frames) = (w.interval(), std::time::Instant::now(), used(), 0);
             while began.elapsed().as_secs() < 8 {
                 w.frame(wait as f32 / 1000.0);
@@ -254,7 +262,7 @@ mod live {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: w!("SynoramaWallpaper"), ..Default::default() });
-            let w = Wallpaper::new(4, &video, 1920, 1080).unwrap();
+            let w = Wallpaper::new(4, &video, 1920, 1080, &scenes::USUAL).unwrap();
             let Content::Video(engine) = &w.content else { panic!("not a video") };
             let extra: IMFMediaEngineEx = engine.cast().unwrap();
             let count = |s| extra.GetStatistics(s).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(0);

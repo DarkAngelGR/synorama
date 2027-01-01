@@ -1,4 +1,5 @@
 //! A transparent, per-pixel-alpha surface drawn with Direct2D.
+use crate::themes::{self, Theme};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::*;
@@ -68,33 +69,29 @@ pub fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Is the light look on?
+/// Is a light theme on?
 pub fn light() -> bool {
-    LIGHT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn set_light(on: bool) {
-    LIGHT.store(on, std::sync::atomic::Ordering::Relaxed);
+    themes::now().light
 }
 
 pub fn pick(dark: u32, bright: u32) -> u32 {
     if light() { bright } else { dark }
 }
 
-/// Everything is written for the dark look, with white text. In the light look these become ink.
+/// Everything is written for the plain dark look, with white text. Here it gets the theme's colours.
 /// White that has to stay white, on a coloured button for example, is ALWAYS_WHITE.
-const INK: [(u32, u32); 4] = [(0xffffff, 0x1c1c1e), (0x8e8e93, 0x66666b), (0xffd60a, 0x8f6b00), (0xff9f0a, 0xb25a00)];
 pub const ALWAYS_WHITE: u32 = 0xfefefe;
 
-fn tone(c: D2D1_COLOR_F, light: bool) -> D2D1_COLOR_F {
-    if !light {
-        return c;
-    }
+fn tone(c: D2D1_COLOR_F, t: &Theme) -> D2D1_COLOR_F {
     let part = |v: f32| (v * 255.0).round() as u32;
     let rgb = part(c.r) << 16 | part(c.g) << 8 | part(c.b);
-    INK.iter().find(|i| i.0 == rgb).map_or(c, |i| rgba(i.1, c.a))
+    match rgb {
+        0xffffff => rgba(t.text, if t.strong && c.a > 0.4 { c.a.max(0.92) } else { c.a }),
+        0x8e8e93 => rgba(t.soft, c.a),
+        0xffd60a if t.light => rgba(0x8f6b00, c.a),
+        0xff9f0a if t.light => rgba(0xb25a00, c.a),
+        _ => c,
+    }
 }
 
 fn brightness(c: D2D1_COLOR_F) -> f32 {
@@ -137,7 +134,8 @@ pub struct Painter<'a> {
 
 impl Painter<'_> {
     fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
-        let c = tone(D2D1_COLOR_F { a: c.a * self.opacity.get(), ..c }, light());
+        let c = tone(c, themes::now());
+        let c = D2D1_COLOR_F { a: c.a * self.opacity.get(), ..c };
         unsafe { self.rt.CreateSolidColorBrush(&c, None).ok() }
     }
 
@@ -573,9 +571,10 @@ mod tests {
     #[test]
     fn both_looks_can_be_read() {
         let same = |c: D2D1_COLOR_F, rgb: u32| (c.r, c.g, c.b) == (rgba(rgb, 1.0).r, rgba(rgb, 1.0).g, rgba(rgb, 1.0).b);
-        let t = tone(rgba(0xffffff, 0.5), true);
+        let (dark, light) = (&themes::THEMES[0], &themes::THEMES[1]);
+        let t = tone(rgba(0xffffff, 0.5), light);
         assert!(same(t, 0x1c1c1e) && t.a == 0.5);
-        assert!(same(tone(rgba(ALWAYS_WHITE, 1.0), true), ALWAYS_WHITE) && same(tone(rgba(0xffffff, 1.0), false), 0xffffff));
+        assert!(same(tone(rgba(ALWAYS_WHITE, 1.0), light), ALWAYS_WHITE) && same(tone(rgba(0xffffff, 1.0), dark), 0xffffff));
         for rgb in [0x000000, 0xffffff, 0x0a84ff, 0xffff00, 0x200040, 0xdd99ee] {
             assert!(brightness(rgba(readable(rgb, true), 1.0)) < 0.39, "{rgb:06x}");
             assert!(brightness(rgba(readable(rgb, false), 1.0)) > 0.29, "{rgb:06x}");

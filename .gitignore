@@ -1,0 +1,9 @@
+# Rebuildable or personal: never part of the history
+/app/target/
+/old-*/
+*.exe
+*.lnk
+config*.ini
+notes.txt
+shelf.txt
+log.txt

@@ -92,6 +92,11 @@ fn chip(from_right: f32, w: f32) -> Rect {
     Rect::new(LEFT + OPEN_W - 20.0 - from_right - w, 15.0, w, 22.0)
 }
 
+/// The scroll position, moved just enough to show row `i`.
+pub fn reveal(scroll: usize, i: usize) -> usize {
+    scroll.clamp((i + 1).saturating_sub(ROWS), i)
+}
+
 /// How far the list can scroll: whole rows.
 pub fn furthest(page: Page, x: &Extras) -> usize {
     match page {
@@ -189,6 +194,8 @@ pub struct Look<'a> {
     pub dropping: bool,
     pub title: &'a str,
     pub artist: &'a str,
+    /// The selected row while the keyboard is in charge.
+    pub picked: Option<usize>,
 }
 
 const SOFT: (u32, f32) = (0xffffff, 0.66);
@@ -270,8 +277,15 @@ pub fn draw(p: &Painter, page: Page, x: &Extras, clock: &Clock, look: &Look) {
             Hit::ClipRemove(i) if hot(hit) || hot(Hit::Clip(i)) => small_cross(p, r, hot(hit)),
             Hit::ShelfRemove(i) if hot(hit) || hot(Hit::Shelf(i)) => small_cross(p, r, hot(hit)),
             Hit::Clip(i) => {
-                p.round(r, 8.0, rgba(0xffffff, if hot(hit) || hot(Hit::ClipRemove(i)) { 0.16 } else { 0.06 }));
-                p.text(&clip::preview(&x.clips.items[i]), Rect::new(r.x + 10.0, r.y, r.w - 42.0, r.h), 12.0, false, white, Align::Left, TEXT, false);
+                let lit = look.picked.map_or(hot(hit) || hot(Hit::ClipRemove(i)), |at| at == i);
+                p.round(r, 8.0, rgba(0xffffff, if lit { 0.18 } else { 0.06 }));
+                let mut indent = 10.0;
+                if look.picked.is_some() {
+                    indent = 28.0;
+                    let number = (i - look.scroll + 1).to_string();
+                    p.text(&number, Rect::new(r.x, r.y, indent, r.h), 11.0, true, if lit { accent } else { soft }, Align::Center, TEXT, false);
+                }
+                p.text(&clip::preview(&x.clips.items[i]), Rect::new(r.x + indent, r.y, r.w - 32.0 - indent, r.h), 12.0, false, white, Align::Left, TEXT, false);
             }
             Hit::Shelf(i) => {
                 let item = &x.shelf.items[i];

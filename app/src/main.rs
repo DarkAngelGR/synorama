@@ -8,12 +8,14 @@ mod clock;
 mod config;
 mod draw;
 mod island;
+mod keys;
 mod mixer;
 mod notes;
 mod online;
 mod pages;
 mod power;
 mod scenes;
+mod settings;
 mod shelf;
 mod shrink;
 mod system;
@@ -25,6 +27,7 @@ use config::Config;
 use draw::{Factories, Surface};
 use island::Island;
 use pages::{Extras, Page};
+use settings::id;
 use std::cell::RefCell;
 use system::{Media, Stats};
 use wallpaper::Wallpaper;
@@ -51,6 +54,8 @@ pub const WM_NOTES_SAVED: u32 = WM_APP + 2;
 const WM_MIXER: u32 = WM_APP + 3;
 const WM_ONLINE: u32 = WM_APP + 4;
 const WM_SHRUNK: u32 = WM_APP + 5;
+/// Notch was started a second time: show the settings.
+const WM_AGAIN: u32 = WM_APP + 6;
 const WM_MOUSE_LEFT: u32 = 0x02A3; // WM_MOUSELEAVE
 
 const TICK: usize = 1; // 500 ms: refresh information
@@ -62,6 +67,7 @@ const OPEN: usize = 6; // short hover pause before opening
 const CLIP: usize = 8; // read the clipboard, again if it was busy
 const REST: usize = 9; // a game has been up for a while
 const COPY: usize = 10; // the smaller copy is taking long: play the original meanwhile
+const BACK: usize = 11; // return to the window the keyboard came from
 const LAYOUT: usize = 7; // apply a screen change once things are quiet
 
 const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
@@ -87,8 +93,27 @@ enum Hold {
 enum After {
     Nothing,
     Copy(String),
+    /// Copy this, then paste it into the window that was in front.
+    Paste(String),
     DragOut(Vec<std::path::PathBuf>),
     AskTown,
+}
+
+/// The island was opened with a shortcut.
+#[derive(Clone, Copy)]
+struct Keyboard {
+    /// The window that was in front.
+    from: HWND,
+    /// Where the mouse was. Until it moves, it does not take part.
+    mouse: POINT,
+}
+
+/// On the way back to that window, once the keys have been let go.
+#[derive(Clone, Copy)]
+struct Back {
+    to: HWND,
+    paste: bool,
+    tries: u32,
 }
 
 struct App {
@@ -131,6 +156,12 @@ struct App {
     frame_timer: bool,
     dance_timer: bool,
     started: std::time::Instant,
+    keyboard: Option<Keyboard>,
+    back: Option<Back>,
+    /// The shortcuts Windows is watching for now, and which of them it accepted.
+    keys_live: [Option<keys::Key>; 2],
+    keys_ok: [bool; 2],
+    settings: Option<settings::Window>,
 }
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -220,6 +251,7 @@ impl App {
         if quiet != self.quiet {
             self.quiet = quiet;
             if quiet {
+                (self.keyboard, self.back, self.island.keys) = (None, None, false);
                 (self.island.open, self.island.hover, self.island.dropping) = (false, None, false);
                 self.island.settle(&self.media);
             }
@@ -245,6 +277,123 @@ impl App {
         }
         audio::listen(!quiet && !self.sleeping() && self.media.playing);
         self.sync_timers();
+        self.sync_keys();
+    }
+
+    /// Holds the shortcuts only while they can be used, so games get every key.
+    fn sync_keys(&mut self) {
+        let capturing = self.settings.as_ref().is_some_and(|s| s.view.capturing.is_some());
+        let wanted = self.config.shortcuts && !self.quiet && !self.sleeping() && !capturing;
+        let wanted = if wanted { self.config.keys } else { [None; 2] };
+        if wanted == self.keys_live {
+            return;
+        }
+        for id in 0..2 {
+            keys::release(self.main, id);
+        }
+        for (id, key) in wanted.iter().enumerate() {
+            if let Some(key) = key {
+                self.keys_ok[id] = key.register(self.main, id);
+            }
+        }
+        self.keys_live = wanted;
+    }
+
+    fn close_island(&mut self) {
+        (self.keyboard, self.island.keys) = (None, false);
+        (self.island.open, self.island.hover) = (false, None);
+        self.animate();
+        self.paint_island();
+    }
+
+    /// A shortcut was pressed. True if the island should now get the keyboard.
+    fn shortcut(&mut self, which: usize) -> bool {
+        // A game may have come up since the last look.
+        self.update_state();
+        if self.quiet || self.sleeping() {
+            return false;
+        }
+        let clipboard = which == keys::CLIPBOARD;
+        if self.keyboard.is_some() {
+            if !clipboard || self.island.page == Page::Clipboard {
+                self.go_back(false);
+            } else {
+                self.show_page(Page::Clipboard);
+                self.paint_island();
+            }
+            return false;
+        }
+        let mut mouse = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut mouse);
+        }
+        let front = unsafe { GetForegroundWindow() };
+        let from = self.back.take().map_or(front, |b| if front == self.island_hwnd { b.to } else { front });
+        self.keyboard = Some(Keyboard { from, mouse });
+        self.island.keys = true;
+        self.open_island();
+        if clipboard {
+            self.show_page(Page::Clipboard);
+        }
+        self.animate();
+        self.paint_island();
+        true
+    }
+
+    /// Closes the island and returns to the window the user was in.
+    fn go_back(&mut self, paste: bool) {
+        if let Some(k) = self.keyboard {
+            self.back = Some(Back { to: k.from, paste, tries: 0 });
+            unsafe {
+                SetTimer(Some(self.main), BACK, 15, None);
+            }
+        }
+        self.close_island();
+    }
+
+    /// A key pressed while the island has the keyboard.
+    fn key(&mut self, key: VIRTUAL_KEY) -> After {
+        let now = std::time::Instant::now();
+        let clips = self.extras.clips.items.len();
+        let step = |at: usize, up: bool, last: usize| if up { at.saturating_sub(1) } else { (at + 1).min(last) };
+        match (key, self.island.page) {
+            (VK_ESCAPE, _) => {
+                self.go_back(false);
+                return After::Nothing;
+            }
+            (VK_LEFT | VK_RIGHT | VK_TAB, page) => {
+                let back = key == VK_LEFT || (key == VK_TAB && keys::held() & 4 != 0);
+                let (at, n) = (pages::TABS.iter().position(|t| t.0 == page).unwrap_or(0), pages::TABS.len());
+                self.show_page(pages::TABS[(at + if back { n - 1 } else { 1 }) % n].0);
+            }
+            (VK_UP | VK_DOWN, Page::Clipboard) => {
+                self.island.picked = step(self.island.picked, key == VK_UP, clips.saturating_sub(1));
+                self.island.scroll = pages::reveal(self.island.scroll, self.island.picked);
+            }
+            (VK_RETURN, Page::Clipboard) => return self.paste(self.island.picked),
+            (VK_DELETE, Page::Clipboard) => {
+                self.extras.clips.remove(self.island.picked);
+                self.island.picked = self.island.picked.min(self.extras.clips.items.len().saturating_sub(1));
+                self.island.scroll = self.island.scroll.min(pages::furthest(Page::Clipboard, &self.extras));
+            }
+            (VIRTUAL_KEY(code @ (0x31..=0x35 | 0x61..=0x65)), Page::Clipboard) => return self.paste(self.island.scroll + (code as usize & 0xf) - 1),
+            (VK_UP | VK_DOWN, Page::Timer) => self.island.clock.adjust(key == VK_UP),
+            (VK_SPACE | VK_RETURN, Page::Timer) => {
+                self.island.alarm = false;
+                self.island.clock.toggle(now);
+            }
+            (VK_SPACE, Page::Home | Page::Lyrics) => self.media.toggle(),
+            (VK_UP | VK_DOWN, Page::Home) => system::set_volume(system::volume().0 + if key == VK_UP { 0.05 } else { -0.05 }),
+            (VK_UP | VK_DOWN, page) => self.island.scroll = step(self.island.scroll, key == VK_UP, pages::furthest(page, &self.extras)),
+            _ => return After::Nothing,
+        }
+        self.animate();
+        self.paint_island();
+        After::Nothing
+    }
+
+    fn paste(&mut self, i: usize) -> After {
+        self.extras.clips.items.get(i).map_or(After::Nothing, |text| After::Paste(text.clone()))
     }
 
     fn tick(&mut self) {
@@ -267,6 +416,7 @@ impl App {
             }
             self.extras.online.keep_fresh();
             self.show_outside();
+            self.paint_settings();
             if self.island.open && self.island.page == Page::Lyrics {
                 self.extras.online.want_lyrics(&self.media.title, &self.media.artist, self.media.length);
             }
@@ -475,6 +625,12 @@ impl App {
         (self.scale, self.screen) = (scale, screen);
         let px = |v: f32| (v * scale).round() as i32;
         if changed {
+            // It would be the wrong size. Posted, because the app is busy here.
+            if let Some(s) = &self.settings {
+                unsafe {
+                    let _ = PostMessageW(Some(s.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
             let (iw, ih) = (px(island::WIDTH), px(island::HEIGHT));
             if let Ok(s) = Surface::new(&self.f, iw, ih, scale) {
                 self.island_surface = s;
@@ -569,6 +725,9 @@ impl App {
             Tab(page) => self.show_page(page),
             Clip(i) => {
                 if let Some(text) = self.extras.clips.items.get(i) {
+                    if self.keyboard.is_some() {
+                        return After::Paste(text.clone());
+                    }
                     self.extras.copied = Some(now);
                     self.island.scroll = 0;
                     return After::Copy(text.clone());
@@ -600,12 +759,7 @@ impl App {
                 self.island.clock.toggle(now);
             }
             Reset => self.island.clock.reset(),
-            Units => {
-                self.config.fahrenheit = !self.config.fahrenheit;
-                self.extras.online.fahrenheit = self.config.fahrenheit;
-                self.config.save();
-                self.show_outside();
-            }
+            Units => self.switch_units(),
             Town => return After::AskTown,
             Lyric(i) => {
                 if let online::Lyrics::Timed(lines) = &self.extras.online.lyrics {
@@ -617,7 +771,16 @@ impl App {
         }
         // The list may have become shorter.
         self.island.scroll = self.island.scroll.min(pages::furthest(self.island.page, &self.extras));
+        self.island.picked = self.island.picked.min(self.extras.clips.items.len().saturating_sub(1));
         After::Nothing
+    }
+
+    fn switch_units(&mut self) {
+        self.config.fahrenheit = !self.config.fahrenheit;
+        self.extras.online.fahrenheit = self.config.fahrenheit;
+        self.config.save();
+        self.show_outside();
+        self.paint_island();
     }
 
     /// Turning it off also forgets what was copied.
@@ -723,6 +886,12 @@ fn finish(hwnd: HWND, after: After) {
                 }
             }
         }
+        After::Paste(text) => {
+            if let Some(main) = with_app(|a| a.main) {
+                let copied = clip::write(main, &text);
+                with_app(|a| a.go_back(copied));
+            }
+        }
         After::DragOut(paths) => {
             let result = unsafe {
                 let _ = ReleaseCapture();
@@ -742,6 +911,53 @@ fn finish(hwnd: HWND, after: After) {
             });
         }
     }
+}
+
+/// Runs every few milliseconds after the keyboard is done with the island.
+fn go_back_step() {
+    let Some(Some((main, back))) = with_app(|a| {
+        if let Some(b) = &mut a.back {
+            b.tries += 1;
+        }
+        a.back.map(|b| (a.main, b))
+    }) else {
+        return stop_going_back("");
+    };
+    let island = with_app(|a| a.island_hwnd).unwrap_or_default();
+    let exists = unsafe { IsWindow(Some(back.to)).as_bool() } && back.to != main;
+    let text = if back.paste { "Copied, press Ctrl+V" } else { "" };
+    if !exists || back.tries > 130 {
+        return stop_going_back(text);
+    }
+    if !keys::hands_off() {
+        return;
+    }
+    if !keys::in_front(back.to) {
+        // Only from the island: if the user has gone elsewhere, leave them there.
+        if unsafe { GetForegroundWindow() } != island && back.tries > 20 {
+            return stop_going_back(text);
+        }
+        keys::bring_forward(back.to);
+        return;
+    }
+    let desktop = matches!(system::class_of(back.to).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
+    if !back.paste || desktop || system::is_game(back.to) {
+        return stop_going_back(if desktop { text } else { "" });
+    }
+    stop_going_back(if keys::press_paste() { "" } else { text });
+}
+
+fn stop_going_back(text: &str) {
+    with_app(|a| {
+        a.back = None;
+        unsafe {
+            let _ = KillTimer(Some(a.main), BACK);
+        }
+        if !text.is_empty() {
+            a.island.say(mixer::Notice { icon: "\u{E77F}", text: text.into() });
+            a.animate();
+        }
+    });
 }
 
 extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -773,6 +989,19 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     _ => {}
                 }
                 let hover = a.island.hit(&a.media, &a.extras, x, y);
+                if let Some(k) = a.keyboard {
+                    // Windows reports a move when the island opens under a still mouse.
+                    let mut at = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut at);
+                    }
+                    if at == k.mouse {
+                        return;
+                    }
+                    if let Some(island::Hit::Clip(i) | island::Hit::ClipRemove(i)) = hover {
+                        a.island.picked = i;
+                    }
+                }
                 if hover != a.island.hover {
                     a.island.hover = hover;
                     a.paint_island();
@@ -814,6 +1043,29 @@ extern "system" fn island_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             finish(hwnd, after);
+        }
+        WM_KEYDOWN => {
+            let after = with_app(|a| if a.keyboard.is_some() { a.key(VIRTUAL_KEY(wparam.0 as u16)) } else { After::Nothing });
+            finish(hwnd, after.unwrap_or(After::Nothing));
+        }
+        // Alt is often still down from the shortcut and must not open a window menu. F4 closes.
+        WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR => {
+            if msg == WM_SYSKEYDOWN && wparam.0 == VK_F4.0 as usize {
+                with_app(|a| a.go_back(false));
+            }
+        }
+        // The user went to another window.
+        WM_ACTIVATE if wparam.0 & 0xffff == 0 => {
+            with_app(|a| {
+                if a.keyboard.take().is_some() {
+                    a.island.keys = false;
+                    if a.tracking {
+                        a.paint_island();
+                    } else {
+                        a.close_island();
+                    }
+                }
+            });
         }
         // Dragging also ends if Windows takes the mouse away.
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -1016,7 +1268,6 @@ fn pick_video(owner: HWND) -> Option<String> {
 /// The tray menu. Must be called while the app is not borrowed, because it pumps messages.
 fn menu(main: HWND) {
     let Some(c) = with_app(|a| a.config.clone()) else { return };
-    let (chosen_wallpaper, widget_on) = (c.wallpaper, c.widget_on);
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     let add = |m: HMENU, id: usize, text: &str, on: bool| unsafe {
         let _ = AppendMenuW(m, MF_STRING | check(on), id, &HSTRING::from(text));
@@ -1024,26 +1275,18 @@ fn menu(main: HWND) {
     let chosen = unsafe {
         let (Ok(root), Ok(walls), Ok(items)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else { return };
         for (i, name) in wallpaper::NAMES.iter().enumerate() {
-            add(walls, 100 + i, name, chosen_wallpaper as usize == i);
+            add(walls, id::WALLPAPER + i, name, c.wallpaper as usize == i);
         }
-        add(walls, 110, "Choose video file...", false);
-        let _ = AppendMenuW(walls, MF_SEPARATOR, 0, None);
-        add(walls, 111, "Lower frame rate", c.low_fps);
         for (i, name) in widgets::NAMES.iter().enumerate() {
-            add(items, 200 + i, name, widget_on[i]);
+            add(items, id::WIDGET + i, name, c.widget_on[i]);
         }
+        add(root, id::SETTINGS, "Settings...", false);
+        let _ = AppendMenuW(root, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(root, MF_POPUP, walls.0 as usize, w!("Live wallpaper"));
         let _ = AppendMenuW(root, MF_POPUP, items.0 as usize, w!("Widgets"));
+        add(root, id::GAME_MODE, "Game mode", c.game_mode);
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, None);
-        add(items, 210, "Lock positions", c.locked);
-        add(items, 211, "Reset positions", false);
-        add(root, 302, "Game mode (hide island, pause wallpaper)", c.game_mode);
-        add(root, 303, "Clipboard history", c.clipboard);
-        add(root, 304, "Battery and headphone messages", c.alerts);
-        add(root, 306, "Lyrics (looked up online)", c.lyrics);
-        add(root, 305, if c.town.is_empty() { "Weather..." } else { "Weather town..." }, !c.town.is_empty());
-        add(root, 300, "Start with Windows", starts_with_windows());
-        add(root, 301, "Quit Notch", false);
+        add(root, id::QUIT, "Quit Notch", false);
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let _ = SetForegroundWindow(main);
@@ -1051,15 +1294,21 @@ fn menu(main: HWND) {
         let _ = DestroyMenu(root);
         id
     };
+    command(main, chosen);
+    with_app(|a| a.paint_settings());
+}
+
+/// Carries out a choice from the tray menu or the settings window, also while the app is free.
+fn command(owner: HWND, chosen: usize) {
     match chosen {
         100..=104 => {
-            let mut choice = (chosen - 100) as u32;
+            let mut choice = (chosen - id::WALLPAPER) as u32;
             let video = with_app(|a| a.config.video.clone()).unwrap_or_default();
             let mut picked = None;
             if choice == 4 && !std::path::Path::new(&video).is_file() {
-                picked = pick_video(main);
+                picked = pick_video(owner);
                 if picked.is_none() {
-                    choice = chosen_wallpaper;
+                    choice = with_app(|a| a.config.wallpaper).unwrap_or_default();
                 }
             }
             with_app(|a| {
@@ -1070,8 +1319,8 @@ fn menu(main: HWND) {
                 a.set_wallpaper(choice);
             });
         }
-        110 => {
-            if let Some(v) = pick_video(main) {
+        id::VIDEO => {
+            if let Some(v) = pick_video(owner) {
                 with_app(|a| {
                     a.config.video = v;
                     a.config.save();
@@ -1079,20 +1328,20 @@ fn menu(main: HWND) {
                 });
             }
         }
-        111 => {
+        id::LOW_FPS => {
             with_app(|a| {
                 a.config.low_fps = !a.config.low_fps;
                 a.config.save();
                 a.set_wallpaper(a.config.wallpaper);
             });
         }
-        210 => {
+        id::LOCK => {
             with_app(|a| {
                 a.config.locked = !a.config.locked;
                 a.config.save();
             });
         }
-        211 => {
+        id::RESET => {
             with_app(|a| {
                 a.config.widget_pos = config::default_positions(a.screen.0, a.scale);
                 a.config.save();
@@ -1101,7 +1350,7 @@ fn menu(main: HWND) {
                 }
             });
         }
-        302 => {
+        id::GAME_MODE => {
             with_app(|a| {
                 a.config.game_mode = !a.config.game_mode;
                 a.config.save();
@@ -1109,14 +1358,25 @@ fn menu(main: HWND) {
                 a.paint_island();
             });
         }
-        303 => {
+        id::CLIPBOARD => {
             with_app(|a| {
                 a.switch_clipboard();
                 a.paint_island();
             });
         }
-        305 => ask_town(),
-        306 => {
+        id::TOWN => ask_town(),
+        id::SETTINGS => settings::open(),
+        id::UNITS => {
+            with_app(|a| a.switch_units());
+        }
+        id::SHORTCUTS => {
+            with_app(|a| {
+                a.config.shortcuts = !a.config.shortcuts;
+                a.config.save();
+                a.sync_keys();
+            });
+        }
+        id::LYRICS => {
             with_app(|a| {
                 a.config.lyrics = !a.config.lyrics;
                 a.extras.online.lyrics_on = a.config.lyrics;
@@ -1126,7 +1386,7 @@ fn menu(main: HWND) {
                 }
             });
         }
-        304 => {
+        id::ALERTS => {
             with_app(|a| {
                 a.config.alerts = !a.config.alerts;
                 a.config.save();
@@ -1134,7 +1394,7 @@ fn menu(main: HWND) {
         }
         200..=203 => {
             with_app(|a| {
-                let k = chosen - 200;
+                let k = chosen - id::WIDGET;
                 a.config.widget_on[k] = !a.config.widget_on[k];
                 if a.config.widget_on[k] {
                     a.avoid_overlap(k);
@@ -1143,9 +1403,11 @@ fn menu(main: HWND) {
                 a.show_widgets();
             });
         }
-        300 => set_start_with_windows(!starts_with_windows()),
-        301 => unsafe {
-            let _ = DestroyWindow(main);
+        id::STARTUP => set_start_with_windows(!starts_with_windows()),
+        id::QUIT => unsafe {
+            if let Some(main) = with_app(|a| a.main) {
+                let _ = DestroyWindow(main);
+            }
         },
         _ => {}
     }
@@ -1187,6 +1449,23 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 a.paint_island();
             });
         }
+        WM_HOTKEY => {
+            if with_app(|a| a.shortcut(wparam.0.saturating_sub(1))) == Some(true) {
+                let island = with_app(|a| a.island_hwnd).unwrap_or_default();
+                if !keys::bring_forward(island) {
+                    // Still useful with the mouse, and it closes by itself.
+                    with_app(|a| {
+                        (a.keyboard, a.island.keys) = (None, false);
+                        a.paint_island();
+                        unsafe {
+                            SetTimer(Some(a.main), CLOSE, 4000, None);
+                        }
+                    });
+                }
+            }
+        }
+        WM_TIMER if wparam.0 == BACK => go_back_step(),
+        WM_AGAIN => settings::open(),
         WM_CLIPBOARDUPDATE => {
             with_app(|a| a.clip_tries = 0);
             // A short wait lets the program that copied finish.
@@ -1274,7 +1553,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     unsafe {
                         let _ = KillTimer(Some(hwnd), CLOSE);
                     }
-                    if !a.tracking && a.hold == Hold::Nothing && !a.island.dropping {
+                    if !a.tracking && a.hold == Hold::Nothing && !a.island.dropping && a.keyboard.is_none() {
                         a.island.open = false;
                         a.island.hover = None;
                         a.animate();
@@ -1358,6 +1637,11 @@ fn register(name: PCWSTR, proc_: WNDPROC) {
     }
 }
 
+/// icon.png is built into the program; falls back to the plain icon if it fails.
+fn icon(size: i32) -> Result<HICON> {
+    unsafe { CreateIconFromResourceEx(include_bytes!("../icon.png"), true, 0x0003_0000, size, size, LR_DEFAULTCOLOR).or_else(|_| LoadIconW(None, IDI_APPLICATION)) }
+}
+
 fn create(class: PCWSTR, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
     unsafe { CreateWindowExW(ex, class, w!("Notch"), WS_POPUP, x, y, w, h, None, None, None, None) }
 }
@@ -1428,6 +1712,21 @@ fn snapshot(folder: &std::path::Path) -> Result<()> {
         island.hover = hover;
         shot(name, &mut island, &extras)?;
     }
+    island.show_page(Page::Clipboard);
+    (island.keys, island.picked) = (true, 2);
+    shot("page-keyboard", &mut island, &extras)?;
+    island.keys = false;
+    let mut config = Config::load(1920, 1.0);
+    config.town = "Paris, France|0|0".into();
+    let stills = settings::stills(&f, 1.0);
+    for section in 0..5 {
+        let capturing = (section == 3).then_some(1);
+        let view = settings::View { section, capturing, hover: Some(settings::Hit::Section(1)), stills: stills.clone(), ..Default::default() };
+        let facts = settings::Facts { config: &config, startup: true, keys_ok: [false, true], accent: 0x0a84ff };
+        let s = Surface::new(&f, (settings::W + 2.0 * settings::MARGIN) as i32, (settings::H + 2.0 * settings::MARGIN) as i32, 1.0)?;
+        s.paint(&f, |p| settings::draw(p, &view, &facts));
+        let _ = s.save_bmp(&folder.join(format!("settings{section}.bmp")));
+    }
     island.clock.view = clock::Kind::Focus;
     island.clock.toggle(std::time::Instant::now());
     shot("page-focus", &mut island, &extras)?;
@@ -1469,6 +1768,14 @@ fn run() -> Result<()> {
 
         let _mutex = CreateMutexW(None, true, w!("Local\\NotchRust"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if first.is_none() {
+                if let Ok(running) = FindWindowW(w!("NotchMain"), None) {
+                    let mut process = 0;
+                    GetWindowThreadProcessId(running, Some(&mut process));
+                    let _ = AllowSetForegroundWindow(process);
+                    let _ = PostMessageW(Some(running), WM_AGAIN, WPARAM(0), LPARAM(0));
+                }
+            }
             return Ok(());
         }
         audio::start();
@@ -1479,6 +1786,7 @@ fn run() -> Result<()> {
         register(w!("NotchWallpaper"), Some(wallpaper::procedure));
         notes::register();
         town::register();
+        settings::register(icon(GetSystemMetrics(SM_CXICON)).unwrap_or_default());
 
         let scale = GetDpiForSystem() as f32 / 96.0;
         let screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
@@ -1523,16 +1831,7 @@ fn run() -> Result<()> {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY,
-            // icon.png is built into the program; fall back to the plain icon if it fails.
-            hIcon: CreateIconFromResourceEx(
-                include_bytes!("../icon.png"),
-                true,
-                0x0003_0000,
-                GetSystemMetrics(SM_CXSMICON),
-                GetSystemMetrics(SM_CYSMICON),
-                LR_DEFAULTCOLOR,
-            )
-            .or_else(|_| LoadIconW(None, IDI_APPLICATION))?,
+            hIcon: icon(GetSystemMetrics(SM_CXSMICON))?,
             ..Default::default()
         };
         for (slot, c) in tray.szTip.iter_mut().zip("Notch".encode_utf16()) {
@@ -1592,6 +1891,11 @@ fn run() -> Result<()> {
             frame_timer: false,
             dance_timer: false,
             started: std::time::Instant::now(),
+            keyboard: None,
+            back: None,
+            keys_live: [None; 2],
+            keys_ok: [true; 2],
+            settings: None,
         };
         app.island.settle(&app.media);
         app.paint_island();

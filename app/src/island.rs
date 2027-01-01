@@ -68,6 +68,10 @@ pub struct Island {
     pub volume_until: Option<Instant>,
     pub page: Page,
     pub scroll: usize,
+    /// The keyboard is in charge of the open island.
+    pub keys: bool,
+    /// The clipboard row Enter will paste.
+    pub picked: usize,
     /// Files are being held over the island.
     pub dropping: bool,
     notice: Option<(Notice, Instant)>,
@@ -113,6 +117,8 @@ impl Island {
             volume_until: None,
             page: Page::Home,
             scroll: 0,
+            keys: false,
+            picked: 0,
             dropping: false,
             notice: None,
             clock: Clock::new(),
@@ -122,7 +128,7 @@ impl Island {
     }
 
     pub fn show_page(&mut self, page: Page) {
-        (self.page, self.scroll, self.hover) = (page, 0, None);
+        (self.page, self.scroll, self.hover, self.picked) = (page, 0, None, 0);
     }
 
     /// Shows a short message while the island is closed.
@@ -323,6 +329,18 @@ impl Island {
         p.unclip();
     }
 
+    /// What the main key does on this page.
+    fn hint(&self, media: &Media, extras: &Extras) -> &'static str {
+        match self.page {
+            Page::Clipboard if !extras.clips.items.is_empty() => "Enter to paste",
+            Page::Timer if self.clock.running() => "Space to pause",
+            Page::Timer => "Space to start",
+            Page::Home | Page::Lyrics if media.playing => "Space to pause",
+            Page::Home | Page::Lyrics if media.has_song() => "Space to play",
+            _ => "Arrows to move",
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_open(&self, p: &Painter, media: &Media, extras: &Extras, stats: &Stats, now: &SYSTEMTIME, seconds: f32, time: &str, soft: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F) {
         let body = self.body();
@@ -331,7 +349,7 @@ impl Island {
         let weekday = DAYS[now.wDayOfWeek as usize % 7];
         let month = MONTHS[(now.wMonth as usize + 11) % 12];
         if self.page != Page::Home {
-            let look = Look { accent: media.accent(), hover: self.hover, scroll: self.scroll, dropping: self.dropping, title: &media.title, artist: &media.artist };
+            let look = Look { accent: media.accent(), hover: self.hover, scroll: self.scroll, dropping: self.dropping, title: &media.title, artist: &media.artist, picked: self.keys.then_some(self.picked) };
             pages::draw(p, self.page, extras, &self.clock, &look);
         } else if media.has_song() {
             p.art(media.art.as_ref(), Rect::new(LEFT + 20.0, 20.0, 66.0, 66.0), 14.0);
@@ -410,9 +428,11 @@ impl Island {
 
         let footer = body.y + body.h - 31.0;
         let on_clock_page = !media.has_song() && self.page == Page::Home;
-        let left = if on_clock_page { "Notch".to_string() } else { format!("{} {} {}  ·  {time}", &weekday[..3], now.wDay, &month[..3]) };
+        let left = if self.keys {
+            "Esc to close".to_string()
+        } else if on_clock_page { "Notch".to_string() } else { format!("{} {} {}  ·  {time}", &weekday[..3], now.wDay, &month[..3]) };
         p.text(&left, Rect::new(LEFT + 22.0, footer, 102.0, 22.0), 11.0, false, soft, Align::Left, TEXT, false);
-        let right = format!("CPU {}%  ·  RAM {}%", stats.cpu, stats.memory);
+        let right = if self.keys { self.hint(media, extras).to_string() } else { format!("CPU {}%  ·  RAM {}%", stats.cpu, stats.memory) };
         p.text(&right, Rect::new(LEFT + 272.0, footer, 110.0, 22.0), 11.0, false, soft, Align::Right, TEXT, false);
     }
 }

@@ -379,7 +379,7 @@ fn accent_of(pixels: &[u8]) -> Option<u32> {
 
 // ---------- what is on screen ----------
 
-fn class_of(h: HWND) -> String {
+pub fn class_of(h: HWND) -> String {
     let mut name = [0u16; 64];
     let n = unsafe { GetClassNameW(h, &mut name) };
     String::from_utf16_lossy(&name[..n.max(0) as usize])
@@ -392,7 +392,7 @@ fn title_of(h: HWND) -> String {
 }
 
 /// Recognised by window name only: Notch never opens or touches a game's process.
-fn is_game(h: HWND) -> bool {
+pub fn is_game(h: HWND) -> bool {
     match class_of(h).as_str() {
         "UnrealWindow" => title_of(h).trim() == "VALORANT",
         "RiotWindowClass" => title_of(h).starts_with("League of Legends (TM)"),

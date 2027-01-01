@@ -50,11 +50,9 @@ struct Area {
 /// Where finished pixels go.
 enum Output {
     Window(HWND, HDC),
-    #[cfg(test)]
     Memory(Vec<u32>, i32),
 }
 
-#[allow(irrefutable_let_patterns)] // there is a second kind in the tests
 impl Output {
     fn begin(&mut self) {
         if let Output::Window(hwnd, dc) = self {
@@ -105,7 +103,6 @@ impl Output {
                     SetDIBitsToDevice(*dc, a.x, a.y, a.w as u32, a.h as u32, 0, 0, 0, a.h as u32, pixels.as_ptr().cast(), &info, DIB_RGB_COLORS);
                 }
             }
-            #[cfg(test)]
             Output::Memory(all, width) => {
                 for row in 0..a.h {
                     let to = ((a.y + row) * *width + a.x) as usize;
@@ -125,6 +122,16 @@ pub struct Scene {
     fresh: bool,
     pixels: Vec<u32>,
     kind: Kind,
+}
+
+/// A single picture, for choosing a wallpaper.
+pub fn still(choice: u32, w: i32, h: i32) -> Vec<u32> {
+    let mut scene = Scene::with(Output::Memory(vec![0; (w * h) as usize], w), choice, w, h);
+    scene.frame(9.0);
+    match scene.output {
+        Output::Memory(pixels, _) => pixels,
+        Output::Window(..) => Vec::new(),
+    }
 }
 
 enum Kind {
@@ -154,7 +161,8 @@ impl Scene {
 
     pub fn frame(&mut self, seconds: f32) {
         self.time += seconds;
-        let all = REDRAW.swap(false, Ordering::Relaxed) | std::mem::take(&mut self.fresh);
+        let asked = matches!(self.output, Output::Window(..)) && REDRAW.swap(false, Ordering::Relaxed);
+        let all = std::mem::take(&mut self.fresh) | asked;
         self.output.begin();
         let (w, h, t) = (self.w, self.h, self.time);
         match &mut self.kind {
@@ -198,7 +206,6 @@ fn patch(out: &mut Output, pixels: &mut Vec<u32>, w: i32, h: i32, areas: &[Area]
         }
         match out {
             Output::Window(..) => out.put(Area { x: 0, y: top, w, h: STRIP.min(h - top) }, pixels),
-            #[cfg(test)]
             Output::Memory(all, width) => {
                 for a in group {
                     for y in a.y..a.y + a.h {

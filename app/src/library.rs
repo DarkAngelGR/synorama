@@ -160,6 +160,7 @@ type Outcome<T> = std::result::Result<T, String>;
 type Ready = (i64, String, String);
 
 enum Answer {
+    Finished(Look),
     Checked(usize, Outcome<Choices>),
     Queue(usize, Outcome<Vec<Download>>),
     Coming(usize, Outcome<Vec<Coming>>),
@@ -214,6 +215,7 @@ pub struct Library {
     age: u32,
     search: Arc<AtomicU32>,
     asked: [Option<Instant>; 4],
+    pending: [bool; 4],
     queue_known: [bool; 2],
     coming_known: [bool; 2],
     /// The newest finished download that has been seen.
@@ -273,6 +275,7 @@ impl Library {
                         });
                     }
                 });
+                say(age, Answer::Finished(look));
             }
         });
         let (wants, inbox) = channel::<Want>();
@@ -312,14 +315,16 @@ impl Library {
         (self.queue_known[which], self.coming_known[which], self.newest[which]) = (false, false, None);
         self.age += 1;
         self.asked = [None; 4];
+        self.pending = [false; 4];
         self.forget_search();
         self.wake();
     }
 
     fn ask(&mut self, look: Look) {
-        if let Some(looks) = &self.looks {
+        // A slow server must not build up minutes of stale polls in the channel.
+        if let Some(looks) = self.looks.as_ref().filter(|_| !self.pending[look as usize]) {
             self.asked[look as usize] = Some(Instant::now());
-            let _ = looks.send(Ask::Look(self.age, look, self.servers.clone()));
+            self.pending[look as usize] = looks.send(Ask::Look(self.age, look, self.servers.clone())).is_ok();
         }
     }
 
@@ -358,7 +363,8 @@ impl Library {
         for (age, answer) in new {
             let old = age != self.age;
             match answer {
-                Answer::Checked(..) | Answer::Queue(..) | Answer::Coming(..) | Answer::History(..) if old => {}
+                Answer::Finished(_) | Answer::Checked(..) | Answer::Queue(..) | Answer::Coming(..) | Answer::History(..) if old => {}
+                Answer::Finished(look) => self.pending[look as usize] = false,
                 Answer::Checked(i, a) => {
                     self.links[i] = match a {
                         Ok(c) => Link::Fine(c),
@@ -503,7 +509,6 @@ impl Library {
         match &self.links[which] {
             Link::Unknown => "Connecting...".into(),
             Link::Trouble(why) => why.clone(),
-            Link::Fine(_) if place.as_ref().is_some_and(Url::exposed) => "Connected, but the key is not encrypted on the way".into(),
             Link::Fine(_) => format!("Connected to {}", place.map(|u| u.host).unwrap_or_default()),
         }
     }
@@ -558,9 +563,23 @@ fn announce(ready: &[Ready]) -> Option<String> {
 
 // ---------- talking to the servers ----------
 
+/// Apply the same rule to the connect window and to addresses saved by earlier versions.
+pub fn server_url(address: &str) -> Outcome<Url> {
+    let address = address.trim();
+    let invalid = "That address does not look right. It should be like http://192.168.1.20:7878";
+    let url = Url::parse(address).ok_or(invalid)?;
+    if !url.exposed() {
+        return Ok(url);
+    }
+    if !address.contains("://") {
+        return Url::parse(&format!("https://{address}")).ok_or_else(|| invalid.into());
+    }
+    Err("Use https:// for a server outside your home network".into())
+}
+
 /// Sends one request and explains what went wrong in plain words.
 fn call(which: usize, server: &Server, method: PCWSTR, path: &str, body: Option<&str>) -> Outcome<String> {
-    let url = Url::parse(&server.address).ok_or("That address cannot be used")?;
+    let url = server_url(&server.address)?;
     let key = unseal(&server.sealed).filter(|k| key_looks_right(k)).ok_or("The saved key cannot be read. Enter it again")?;
     let headers = format!("X-Api-Key: {key}\r\nAccept: application/json\r\nContent-Type: application/json\r\n");
     // A search makes the server ask other sites first, which can take a while.
@@ -611,6 +630,10 @@ fn list(text: &str) -> Outcome<Vec<JsonObject>> {
     Ok((0..array.Size().unwrap_or(0)).filter_map(|i| array.GetObjectAt(i).ok()).collect())
 }
 
+fn root_folders(text: &str) -> Outcome<Vec<String>> {
+    Ok(list(text)?.iter().map(|f| string(f, "path")).filter(|p| !p.is_empty() && !p.contains(char::is_control)).collect())
+}
+
 fn check(which: usize, server: &Server) -> Outcome<Choices> {
     let text = call(which, server, w!("GET"), "/system/status", None)?;
     let about = JsonObject::Parse(&HSTRING::from(text)).map_err(|_| format!("{} was not found at that address", NAMES[which]))?;
@@ -619,11 +642,11 @@ fn check(which: usize, server: &Server) -> Outcome<Choices> {
         return Err(if name.is_empty() { format!("{} was not found at that address", NAMES[which]) } else { format!("That is {name}, not {}", NAMES[which]) });
     }
     let qualities = list(&call(which, server, w!("GET"), "/qualityprofile", None)?)?;
-    let folders = list(&call(which, server, w!("GET"), "/rootfolder", None)?)?;
+    let folders = root_folders(&call(which, server, w!("GET"), "/rootfolder", None)?)?;
     Ok(Choices {
         version: string(&about, "version"),
         qualities: qualities.iter().map(|q| (number(q, "id") as i32, string(q, "name"))).collect(),
-        folders: folders.iter().map(|f| string(f, "path")).filter(|p| !p.is_empty()).collect(),
+        folders,
     })
 }
 
@@ -670,7 +693,10 @@ fn read_queue(text: &str) -> Outcome<Vec<Download>> {
                 _ => remaining(&string(&o, "timeleft")),
             }
         };
-        out.push((id, 1, Download { title, detail, done: if size > 0.0 { (1.0 - left / size).clamp(0.0, 1.0) as f32 } else { 0.0 }, state: words, stuck }));
+        // The activity page measures and draws both strings on every frame.
+        let title = title.chars().take(512).collect();
+        let state = words.chars().take(512).collect();
+        out.push((id, 1, Download { title, detail, done: if size > 0.0 { (1.0 - left / size).clamp(0.0, 1.0) as f32 } else { 0.0 }, state, stuck }));
     }
     Ok(out.into_iter().map(|d| d.2).collect())
 }
@@ -931,6 +957,40 @@ mod tests {
         assert_eq!(unseal("zz"), None);
         assert_eq!(unseal("00ff"), None);
         assert!(key_looks_right(key) && !key_looks_right("short") && !key_looks_right("0123456789abcdef\r\nX: y"));
+    }
+
+    #[test]
+    fn public_servers_require_https_before_reading_the_key() {
+        assert_eq!(server_url("tv.example.com").unwrap().text(), "https://tv.example.com");
+        assert_eq!(server_url("tv.example.com:8989/base").unwrap().text(), "https://tv.example.com:8989/base");
+        assert_eq!(server_url("nas:7878").unwrap().text(), "http://nas:7878");
+        assert_eq!(server_url("http://box.tail.ts.net").unwrap().text(), "http://box.tail.ts.net");
+        let saved = Server { address: "http://tv.example.com".into(), ..Default::default() };
+        assert!(call(MOVIES, &saved, w!("GET"), "", None).unwrap_err().contains("https://"));
+    }
+
+    #[test]
+    fn folders_are_single_lines() {
+        let folders = root_folders(r#"[{"path":"/shows"},{"path":"/a\nradarr=http://other"},{"path":"a\rb"}]"#).unwrap();
+        assert_eq!(folders, ["/shows"]);
+    }
+
+    #[test]
+    fn slow_polls_do_not_pile_up() {
+        let (send, receive) = channel();
+        let mut l = Library { looks: Some(send), ..Default::default() };
+        for _ in 0..10 {
+            l.ask(Look::History);
+            l.ask(Look::Queue);
+        }
+        assert_eq!(receive.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn queue_labels_have_a_display_limit() {
+        let long = "é".repeat(10_000);
+        let d = read_queue(&format!(r#"[{{"title":"{long}","status":"failed","errorMessage":"{long}"}}]"#)).unwrap();
+        assert_eq!((d[0].title.chars().count(), d[0].state.chars().count()), (512, 512));
     }
 
     #[test]

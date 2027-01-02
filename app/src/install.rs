@@ -4,6 +4,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Security::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -145,16 +146,85 @@ pub fn say(text: &str, buttons: MESSAGEBOX_STYLE) -> bool {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Synorama"), buttons | MB_SETFOREGROUND | MB_TOPMOST) == IDYES }
 }
 
+// Both token queries below return a header and one SID pointing into the same buffer.
+#[repr(C)]
+struct TokenInfo<T> {
+    header: T,
+    sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+}
+
+unsafe fn token_info<T: Default>(process: HANDLE, kind: TOKEN_INFORMATION_CLASS) -> Result<Box<TokenInfo<T>>> {
+    let mut token = HANDLE::default();
+    OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+    let token = Owned::new(token);
+    let mut data = Box::new(TokenInfo { header: T::default(), sid: [0; SECURITY_MAX_SID_SIZE as usize] });
+    let mut size = size_of::<TokenInfo<T>>() as u32;
+    GetTokenInformation(*token, kind, Some(std::ptr::from_mut(&mut *data).cast()), size, &mut size)?;
+    Ok(data)
+}
+
+/// Scope the mutex to this sign-in and require medium integrity to create its namespace.
+fn namespace(name: PCWSTR) -> Result<HANDLE> {
+    unsafe {
+        let logon = token_info::<TOKEN_GROUPS>(GetCurrentProcess(), TokenLogonSid)?;
+        let mut bytes = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+        let medium = PSID(bytes.as_mut_ptr().cast());
+        let mut size = size_of_val(&bytes) as u32;
+        CreateWellKnownSid(WinMediumLabelSid, None, Some(medium), &mut size)?;
+        let mut boundary = CreateBoundaryDescriptorW(name, 0);
+        if boundary.is_invalid() {
+            return Err(Error::from_win32());
+        }
+        let mut open = || {
+            AddSIDToBoundaryDescriptor(&mut boundary, logon.header.Groups[0].Sid)?;
+            AddIntegrityLabelToBoundaryDescriptor(&mut boundary, medium)?;
+            let mut handle = CreatePrivateNamespaceW(None, boundary.0, name);
+            if handle.is_invalid() && GetLastError() == ERROR_ALREADY_EXISTS {
+                handle = OpenPrivateNamespaceW(boundary.0, name);
+            }
+            if handle.is_invalid() { Err(Error::from_win32()) } else { Ok(handle) }
+        };
+        let result = open();
+        DeleteBoundaryDescriptor(boundary);
+        result
+    }
+}
+
+/// The handles stay open for the life of this process, including during an update.
+pub fn take_mutex() -> Result<(HANDLE, bool)> {
+    unsafe {
+        namespace(w!("SynoramaSession"))?;
+        let turn = CreateMutexW(None, true, w!("SynoramaSession\\Running"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS && !matches!(WaitForSingleObject(turn, 0), WAIT_ABANDONED | WAIT_OBJECT_0) {
+            // Keep the old name in being too: the copy starting up may be the one that stays.
+            let _ = CreateMutexW(None, false, w!("Local\\SynoramaRust"));
+            return Ok((turn, true));
+        }
+        // Versions through 1.2.1 only know the old name. Keep supporting handover,
+        // but never let that name alone (or access denied) prevent startup.
+        if let Ok(legacy) = CreateMutexW(None, true, w!("Local\\SynoramaRust")) {
+            if GetLastError() == ERROR_ALREADY_EXISTS && running().is_some() {
+                return Ok((legacy, true));
+            }
+        }
+        Ok((turn, false))
+    }
+}
+
 /// Where the copy that owns this window was started from.
 fn origin(window: HWND) -> Option<PathBuf> {
     unsafe {
         let mut process = 0;
         GetWindowThreadProcessId(window, Some(&mut process));
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let handle = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?);
+        let level = token_info::<TOKEN_MANDATORY_LABEL>(*handle, TokenIntegrityLevel).ok()?;
+        let sid = level.header.Label.Sid;
+        let rid = GetSidSubAuthority(sid, u32::from(*GetSidSubAuthorityCount(sid)).checked_sub(1)?);
+        if *rid < windows::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID as u32 {
+            return None;
+        }
         let (mut name, mut size) = ([0u16; 1024], 1024u32);
-        let found = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut size);
-        let _ = CloseHandle(handle);
-        found.ok()?;
+        QueryFullProcessImageNameW(*handle, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut size).ok()?;
         Some(PathBuf::from(String::from_utf16_lossy(&name[..size as usize])))
     }
 }
@@ -169,7 +239,7 @@ pub enum Running {
 
 pub fn running() -> Option<Running> {
     let window = unsafe { FindWindowW(w!("SynoramaMain"), None) }.ok()?;
-    let other = matches!((origin(window), std::env::current_exe()), (Some(a), Ok(b)) if !same(&a, &b));
+    let other = !same(&origin(window)?, &std::env::current_exe().ok()?);
     Some(if other { Running::Other(window) } else { Running::This(window) })
 }
 
@@ -248,6 +318,35 @@ fn remove_soon(program: &Path, folder: &Path) -> std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_mutex_is_private_and_detects_a_second_copy() {
+        unsafe {
+            let parent = std::env::var("SYNORAMA_TEST_PARENT").ok();
+            let alias = format!("SynoramaTest{}", parent.clone().unwrap_or_else(|| std::process::id().to_string()));
+            let name = HSTRING::from(format!("{alias}\\Running"));
+            let public = HSTRING::from(format!("Local\\{alias}"));
+            let _old = Owned::new(CreateMutexW(None, false, &public).unwrap());
+            let alias = HSTRING::from(alias);
+            let space = namespace(PCWSTR(alias.as_ptr())).unwrap();
+            let mutex = Owned::new(CreateMutexW(None, true, &name).unwrap());
+            if parent.is_some() {
+                assert_eq!(GetLastError(), ERROR_ALREADY_EXISTS);
+                assert_eq!(WaitForSingleObject(*mutex, 0), WAIT_TIMEOUT);
+            } else {
+                assert_ne!(GetLastError(), ERROR_ALREADY_EXISTS);
+                // Run only this test in a second test harness, with the same boundary.
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "install::tests::session_mutex_is_private_and_detects_a_second_copy"])
+                    .env("SYNORAMA_TEST_PARENT", std::process::id().to_string())
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .status().unwrap();
+                assert!(result.success());
+            }
+            drop(mutex);
+            ClosePrivateNamespace(space, 0);
+        }
+    }
 
     #[test]
     fn the_program_is_cleared_away() {

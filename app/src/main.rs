@@ -53,7 +53,6 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, SetDefaultDllDirec
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -1102,7 +1101,10 @@ pub fn server_typed(which: usize, address: &str, key: &str) -> String {
     let server = if address.is_empty() {
         library::Server::default()
     } else {
-        let Some(url) = web::Url::parse(address) else { return "That address does not look right. It should be like http://192.168.1.20:7878".into() };
+        let url = match library::server_url(address) {
+            Ok(url) => url,
+            Err(why) => return why,
+        };
         let old = with_app(|a| a.config.servers[which].clone()).unwrap_or_default();
         let sealed = match key {
             "" if old.sealed.is_empty() => return "The API key is needed too.".into(),
@@ -2567,8 +2569,7 @@ fn run() -> Result<()> {
             return snapshot(&folder);
         }
 
-        let turn = CreateMutexW(None, true, w!("Local\\SynoramaRust"))?;
-        let busy = GetLastError() == ERROR_ALREADY_EXISTS;
+        let (turn, busy) = install::take_mutex()?;
         match first.as_deref() {
             Some("--uninstall") => {
                 install::uninstall(args.next().as_deref() == Some("--quiet"), turn, busy);

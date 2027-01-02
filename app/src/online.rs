@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Data::Json::*;
 use windows::Win32::Foundation::*;
-use crate::calendar::{self, Agenda, Event, Wall};
+use crate::calendar::{self, Agenda, Reading, Wall};
 use crate::install::{is_newer, numbers, VERSION};
 use crate::web::{self, encode, Url};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -57,12 +57,12 @@ pub enum Lyrics {
 
 /// Where Synorama comes from.
 pub const PAGE: &str = "https://github.com/DarkAngelGR/synorama";
+const PARTIAL_CALENDAR: &str = "Some calendar events were left out";
 
 enum Ask {
     Find(String),
     Forecast(Town),
-    /// The events behind this link, between two moments.
-    Calendar(String, Wall, Wall),
+    Calendar(String, Wall),
     Newest,
 }
 
@@ -71,7 +71,7 @@ enum Answer {
     Weather(Weather),
     Trouble(&'static str),
     Lyrics(String, Lyrics),
-    Calendar(String, std::result::Result<Vec<Event>, &'static str>),
+    Calendar(String, std::result::Result<Reading, &'static str>),
     Newest(Option<String>),
 }
 
@@ -125,8 +125,8 @@ impl Online {
         std::thread::spawn(move || {
             while let Ok(ask) = inbox.recv() {
                 let town = match ask {
-                    Ask::Calendar(link, from, to) => {
-                        let found = events(&link, from, to);
+                    Ask::Calendar(link, now) => {
+                        let found = events(&link, now);
                         tell(Answer::Calendar(link, found));
                         continue;
                     }
@@ -180,7 +180,11 @@ impl Online {
                 Answer::Trouble(why) => self.trouble = why,
                 // The link may have been changed meanwhile.
                 Answer::Calendar(link, _) if link != self.calendar_link => {}
-                Answer::Calendar(_, Ok(events)) => (self.agenda.events, self.agenda.known, self.agenda.trouble) = (events, true, ""),
+                Answer::Calendar(_, Ok(reading)) => {
+                    self.agenda.events = reading.events;
+                    self.agenda.known = true;
+                    self.agenda.trouble = if reading.limited { PARTIAL_CALENDAR } else { "" };
+                }
                 Answer::Calendar(_, Err(why)) => self.agenda.trouble = why,
                 Answer::Newest(None) => self.looked = "Could not ask GitHub. Try again later",
                 Answer::Newest(Some(version)) => {
@@ -233,11 +237,10 @@ impl Online {
     /// Reads the calendar again every half hour, or after five minutes if the last try failed.
     pub fn keep_calendar(&mut self, now: Wall) {
         let Some(asks) = self.weather_asks.as_ref().filter(|_| self.agenda.on) else { return };
-        let wait = Duration::from_secs(if self.agenda.trouble.is_empty() { 1800 } else { 300 });
+        let wait = Duration::from_secs(if matches!(self.agenda.trouble, "" | PARTIAL_CALENDAR) { 1800 } else { 300 });
         if self.calendar_asked.is_none_or(|t| t.elapsed() > wait) {
             self.calendar_asked = Some(Instant::now());
-            // Back to the start of this month, for the calendar widget.
-            let _ = asks.send(Ask::Calendar(self.calendar_link.clone(), now - 32 * calendar::DAY, now + 62 * calendar::DAY));
+            let _ = asks.send(Ask::Calendar(self.calendar_link.clone(), now));
         }
     }
 
@@ -342,17 +345,19 @@ pub fn calendar_link(typed: &str) -> std::result::Result<(Url, String), &'static
     let start = text.find("://").ok_or(ODD)? + 3;
     let end = text[start..].find(['/', '?']).map_or(text.len(), |at| start + at);
     let path = text[end..].split('#').next().unwrap_or("");
-    let url = Url::parse(&text[..end]).filter(|u| u.secure || !u.exposed()).ok_or(ODD)?;
+    let url = Url::parse(&text[..end]).filter(|u| !u.exposed()).ok_or(ODD)?;
     if !path.starts_with('/') || path.len() > 2000 || !path.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(ODD);
     }
     Ok((url, path.to_string()))
 }
 
-fn events(link: &str, from: Wall, to: Wall) -> std::result::Result<Vec<Event>, &'static str> {
+fn events(link: &str, now: Wall) -> std::result::Result<Reading, &'static str> {
     let (url, path) = calendar_link(link)?;
+    // Back to the start of this month, for the calendar widget.
+    let (from, to) = (now - 32 * calendar::DAY, now + 62 * calendar::DAY);
     match web::send(w!("GET"), &url, &path, "", None, 25, 20_000_000) {
-        Ok((200, bytes)) => calendar::read(&String::from_utf8_lossy(&bytes), from, to, calendar::here),
+        Ok((200, bytes)) => calendar::read(&String::from_utf8_lossy(&bytes), from, to, now, calendar::here),
         Ok((300..=399, _)) => Err("That link leads somewhere else. Copy the .ics link itself"),
         Ok((401 | 403 | 404 | 410, _)) => Err("The calendar is not at that link any more"),
         _ => Err("Could not reach your calendar"),
@@ -388,8 +393,9 @@ fn pick_town(answer: &JsonObject, place: &str) -> Option<Town> {
     let o = found.iter().find(fits)?;
     let area = if string(o, "country_code") == "US" { string(o, "admin1") } else { string(o, "country") };
     let name = string(o, "name");
+    let name = if area.is_empty() { name } else { format!("{name}, {area}") };
     Some(Town {
-        name: if area.is_empty() { name } else { format!("{name}, {area}") },
+        name: name.replace(|c: char| c.is_control() || c == '|', " "),
         latitude: number(o, "latitude").ok()?,
         longitude: number(o, "longitude").ok()?,
     })
@@ -510,17 +516,28 @@ fn lyrics_from(found: &[JsonObject], length: f64) -> Lyrics {
 
 /// Reads "[01:02.50] words" lines. A line may carry several times.
 fn read_lrc(text: &str) -> Vec<(f64, String)> {
+    const MAX_LINES: usize = 4_000;
+    const MAX_STAMPS: usize = 64;
     let mut lines = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().filter(|l| l.len() <= 4096) {
         let (mut rest, mut times) = (line.trim(), Vec::new());
         while let Some((stamp, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
             let time = stamp.split_once(':').and_then(|(m, s)| Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?));
             let Some(time) = time else { break };
+            if times.len() == MAX_STAMPS {
+                times.clear();
+                break;
+            }
             times.push(time);
             rest = after.trim_start();
         }
         let words = if rest.is_empty() { "♪" } else { rest };
-        lines.extend(times.into_iter().map(|t| (t, words.to_string())));
+        if words.len() <= 1024 {
+            lines.extend(times.into_iter().take(MAX_LINES - lines.len()).map(|t| (t, words.to_string())));
+        }
+        if lines.len() == MAX_LINES {
+            break;
+        }
     }
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
     lines
@@ -542,6 +559,15 @@ mod tests {
         assert_eq!(line_at(&l, 5.0), None);
         assert_eq!(line_at(&l, 20.0), Some(1));
         assert_eq!(line_at(&l, 500.0), Some(3));
+    }
+
+    #[test]
+    fn repeated_lyric_timestamps_have_limits() {
+        let many = format!("{}{}\n[0:1]ok", "[0:0]".repeat(1000), "x".repeat(5000));
+        assert_eq!(read_lrc(&many), [(1.0, "ok".into())]);
+        assert!(read_lrc(&"[0:0]".repeat(65)).is_empty());
+        assert!(read_lrc(&format!("[0:0]{}", "x".repeat(1025))).is_empty());
+        assert_eq!(read_lrc(&"[0:0]a\n".repeat(5000)).len(), 4000);
     }
 
     #[test]
@@ -571,6 +597,8 @@ mod tests {
         assert_eq!(pick_town(&all, "texas").unwrap().name, "Paris, Texas");
         assert_eq!(pick_town(&all, "us").unwrap().name, "Paris, Texas");
         assert!(pick_town(&all, "mars").is_none());
+        let odd = JsonObject::Parse(h!(r#"{"results":[{"name":"a\nb","country":"c|d","latitude":1,"longitude":2}]}"#)).unwrap();
+        assert_eq!(pick_town(&odd, "").unwrap().name, "a b, c d");
     }
 
     #[test]
@@ -590,6 +618,8 @@ mod tests {
         assert_eq!(t("https://calendar.google.com/calendar/ical/me%40example.com/private-1a/basic.ics").unwrap(), "https://calendar.google.com/calendar/ical/me%40example.com/private-1a/basic.ics");
         assert_eq!(t("example.com/c.ics?key=a+b,c&x=1#top").unwrap(), "https://example.com/c.ics?key=a+b,c&x=1");
         assert_eq!(t("http://nas/cal.ics").unwrap(), "http://nas/cal.ics");
+        assert!(t("http://[2001:db8::1]/cal.ics").is_err());
+        assert!(t("http://[fd00::1]/cal.ics").is_ok());
         for bad in ["", "hello", "http://example.com/a.ics", "file:///c:/a.ics", "https://a.com/b c.ics", "https://me@a.com/b.ics", "https://a.com/\r\nX: y", "https://"] {
             assert!(t(bad).is_err(), "{bad}");
         }
@@ -610,7 +640,7 @@ mod tests {
         assert_eq!(find_lyrics("qqzzxxy no such song", "nobody qqzz", 100.0).unwrap(), Lyrics::Missing);
         println!("newest version: {:?}", newest().unwrap());
         // Google's public list of holidays.
-        let holidays = events("https://calendar.google.com/calendar/ical/en.usa%23holiday%40group.v.calendar.google.com/public/basic.ics", 20_819 * calendar::DAY, 20_880 * calendar::DAY).unwrap();
+        let holidays = events("https://calendar.google.com/calendar/ical/en.usa%23holiday%40group.v.calendar.google.com/public/basic.ics", 20_819 * calendar::DAY).unwrap().events;
         println!("{} holidays, first {:?}", holidays.len(), holidays.first());
         assert!(!holidays.is_empty());
     }

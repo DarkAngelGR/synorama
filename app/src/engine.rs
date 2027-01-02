@@ -96,7 +96,7 @@ fn running() -> Option<&'static str> {
 /// A file inside the project's own folder; anything pointing elsewhere is refused.
 fn within(folder: &Path, name: &str) -> Option<PathBuf> {
     let inner = Path::new(name);
-    (!name.is_empty() && inner.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))).then(|| folder.join(inner))
+    (!name.is_empty() && !name.contains(char::is_control) && inner.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))).then(|| folder.join(inner))
 }
 
 fn read_project(folder: &Path, text: &str) -> Option<Project> {
@@ -344,6 +344,9 @@ mod tests {
         assert_eq!(p("nonsense"), None);
         assert_eq!(p(r#"{"type":"video","file":"..\\..\\secret.mp4"}"#), None);
         assert_eq!(p(r#"{"type":"video","file":"C:\\secret.mp4"}"#), None);
+        assert_eq!(p(r#"{"type":"video","file":"a\nwallpaper=4\nvideo=other.mp4"}"#), None);
+        assert_eq!(p(r#"{"type":"video","file":"\\\\host\\share\\other.mp4"}"#), None);
+        assert_eq!(p(r#"{"type":"video","file":"\\\\?\\C:\\other.mp4"}"#), None);
     }
 
     #[test]

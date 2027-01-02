@@ -79,6 +79,11 @@ pub fn default_positions(screen_w: i32, scale: f32) -> [(i32, i32); WIDGETS] {
 
 impl Config {
     pub fn load(screen_w: i32, scale: f32) -> Config {
+        let text = fs::read_to_string(folder().join("config.ini")).ok();
+        Self::from_text(screen_w, scale, text.as_deref())
+    }
+
+    fn from_text(screen_w: i32, scale: f32, text: Option<&str>) -> Config {
         let mut c = Config {
             wallpaper: 1,
             video: String::new(),
@@ -113,13 +118,10 @@ impl Config {
             updates: true,
             checked: 0,
             told: String::new(),
-            welcomed: false,
+            // Settings from before there was a welcome: this is no newcomer.
+            welcomed: text.is_some(),
         };
-        let text = fs::read_to_string(folder().join("config.ini"));
-        // Settings from before there was a welcome: this is no newcomer.
-        c.welcomed = text.is_ok();
-        let text = text.unwrap_or_default();
-        for line in text.lines() {
+        for line in text.unwrap_or_default().lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             match key {
                 "wallpaper" => c.wallpaper = value.parse().unwrap_or(1),
@@ -182,26 +184,34 @@ impl Config {
         c
     }
 
-    pub fn save(&self) {
+    fn text(&self) -> String {
+        // A bad value must never write a second setting. Leave valid paths and '=' intact.
+        fn value(s: &str) -> &str {
+            if s.contains(char::is_control) { "" } else { s }
+        }
         let mut out = format!(
             "wallpaper={}\nvideo={}\nlocked={}\ngame_mode={}\nlow_fps={}\nclipboard={}\nalerts={}\nlyrics={}\nfahrenheit={}\ntown={}\n",
-            self.wallpaper, self.video, self.locked as u8, self.game_mode as u8, self.low_fps as u8, self.clipboard as u8, self.alerts as u8, self.lyrics as u8, self.fahrenheit as u8, self.town
+            self.wallpaper, value(&self.video), self.locked as u8, self.game_mode as u8, self.low_fps as u8, self.clipboard as u8, self.alerts as u8, self.lyrics as u8, self.fahrenheit as u8, value(&self.town)
         );
         out += &format!("shortcuts={}\nkey_island={}\nkey_clipboard={}\n", self.shortcuts as u8, Key::save(self.keys[keys::ISLAND]), Key::save(self.keys[keys::CLIPBOARD]));
-        out += &format!("engine={}\nfade={}\nfade_desktop={}\ntaskbar={}\n", self.engine, self.fade, self.fade_desktop as u8, self.taskbar.0);
-        out += &format!("blur={}\ncolour={}\n", self.blur as u8, self.colour);
-        out += &format!("episodes={}\nready={}\n", self.episodes, self.ready as u8);
-        out += &format!("theme={}\npaint={}\naccent={}\nsize={}\ncalendar={}\nremind={}\n", self.theme, self.paint as u8, self.accent, self.size, self.calendar, self.remind as u8);
-        out += &format!("updates={}\nchecked={}\ntold={}\nwelcomed={}\n", self.updates as u8, self.checked, self.told, self.welcomed as u8);
+        out += &format!("engine={}\nfade={}\nfade_desktop={}\ntaskbar={}\n", value(&self.engine), self.fade, self.fade_desktop as u8, value(&self.taskbar.0));
+        out += &format!("blur={}\ncolour={}\n", self.blur as u8, value(&self.colour));
+        out += &format!("episodes={}\nready={}\n", value(&self.episodes), self.ready as u8);
+        out += &format!("theme={}\npaint={}\naccent={}\nsize={}\ncalendar={}\nremind={}\n", self.theme, self.paint as u8, value(&self.accent), self.size, value(&self.calendar), self.remind as u8);
+        out += &format!("updates={}\nchecked={}\ntold={}\nwelcomed={}\n", self.updates as u8, self.checked, value(&self.told), self.welcomed as u8);
         for (name, s) in library::NAMES.iter().zip(&self.servers).filter(|(_, s)| s.used()) {
             let name = name.to_lowercase();
-            out += &format!("{name}={}\n{name}_key={}\n{name}_quality={}\n{name}_folder={}\n", s.address, s.sealed, s.quality, s.folder);
+            out += &format!("{name}={}\n{name}_key={}\n{name}_quality={}\n{name}_folder={}\n", value(&s.address), value(&s.sealed), s.quality, value(&s.folder));
         }
         for i in 0..WIDGETS {
             out += &format!("on{i}={}\n", self.widget_on[i] as u8);
             out += &format!("pos{i}={},{}\n", self.widget_pos[i].0, self.widget_pos[i].1);
         }
-        if let Err(e) = replace("config.ini", &out) {
+        out
+    }
+
+    pub fn save(&self) {
+        if let Err(e) = replace("config.ini", &self.text()) {
             log(&format!("could not save settings: {e}"));
         }
     }
@@ -274,6 +284,20 @@ pub fn log(message: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_stay_on_their_own_lines() {
+        let parse = |s: &str| super::Config::from_text(1920, 1.0, Some(s));
+        let mut c = parse("wallpaper=1\nradarr=http://nas:7878\nsonarr=http://nas:8989\nengine=C:\\a=b\\project.json\n");
+        c.video = "a\nwallpaper=4\nvideo=x.mp4".into();
+        c.town = "a\r\nlocked=1".into();
+        c.servers[1].folder = "/shows\nradarr=http://other".into();
+        let saved = parse(&c.text());
+        assert_eq!(saved.wallpaper, 1);
+        assert!(!saved.locked && saved.video.is_empty() && saved.town.is_empty());
+        assert_eq!(saved.servers[0].address, "http://nas:7878");
+        assert_eq!(saved.engine, r"C:\a=b\project.json");
+    }
+
     #[test]
     fn checkbox_toggles_only_its_own_line() {
         let notes = "- [ ] milk\n- [x] eggs\nplain";

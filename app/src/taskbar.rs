@@ -239,6 +239,10 @@ fn unpack() -> std::io::Result<std::path::PathBuf> {
     Ok(file)
 }
 
+fn shell_taskbar(shell: u32, bar: u32) -> bool {
+    shell != 0 && shell == bar
+}
+
 /// Asks Windows to load the helper into Explorer, through the interface made for developer tools.
 pub fn load_helper() -> Result<()> {
     type Start = unsafe extern "system" fn(PCWSTR, u32, PCWSTR, PCWSTR, GUID, PCWSTR) -> HRESULT;
@@ -255,9 +259,14 @@ pub fn load_helper() -> Result<()> {
             if wait > 0 {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
-            let mut explorer = 0;
+            // A window class name alone does not identify the Windows shell.
+            let (mut shell, mut explorer) = (0, 0);
+            GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
             let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) else { continue };
             GetWindowThreadProcessId(bar, Some(&mut explorer));
+            if !shell_taskbar(shell, explorer) {
+                continue;
+            }
             for n in 1..=100 {
                 let name = HSTRING::from(format!("VisualDiagConnection{n}"));
                 result = start(PCWSTR(name.as_ptr()), explorer, PCWSTR::null(), PCWSTR(file.as_ptr()), CLASS, PCWSTR::null());
@@ -291,6 +300,13 @@ pub fn restore(before: &mut Before) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_shells_taskbar_is_a_target() {
+        assert!(shell_taskbar(123, 123));
+        assert!(!shell_taskbar(0, 0));
+        assert!(!shell_taskbar(123, 456));
+    }
 
     #[test]
     fn the_first_value_is_the_one_kept() {

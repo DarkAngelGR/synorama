@@ -907,6 +907,7 @@ fn shrink(wic: &IWICImagingFactory, bytes: &[u8]) -> Result<Vec<u8>> {
         let input = wic.CreateStream()?;
         input.InitializeFromMemory(bytes)?;
         let frame = wic.CreateDecoderFromStream(&input, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        crate::draw::reasonable(&frame)?;
         let converter = wic.CreateFormatConverter()?;
         converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let scaler = wic.CreateBitmapScaler()?;

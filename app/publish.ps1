@@ -26,6 +26,7 @@ if ($LASTEXITCODE) { throw 'the build could not be downloaded' }
 Expand-Archive -Force "$folder\built.zip" $folder
 $hash = (Get-FileHash "$folder\synorama.exe").Hash.ToLower()
 if (!(Get-Content "$folder\synorama.exe.sha256").StartsWith($hash)) { throw 'the checksum is wrong' }
+if (!(Ask GET "$repo/attestations/sha256:$hash").attestations) { throw 'GitHub has not signed for this file' }
 $version = (Get-Item "$folder\synorama.exe").VersionInfo.FileVersion
 if ("v$version" -ne $Tag) { throw "this is version $version" }
 

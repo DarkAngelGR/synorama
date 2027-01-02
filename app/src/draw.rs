@@ -17,6 +17,17 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub const TEXT: &str = "Segoe UI Variable Text";
 pub const ICONS: &str = "Segoe Fluent Icons";
 
+/// The size of a picture from elsewhere. A small file can claim to be enormous, and unpacking that
+/// would use up the memory.
+pub fn reasonable(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32)> {
+    let (mut w, mut h) = (0, 0);
+    unsafe { frame.GetSize(&mut w, &mut h)? };
+    if w == 0 || h == 0 || w > 12_000 || h > 12_000 || w * h > 64_000_000 {
+        return Err(Error::empty());
+    }
+    Ok((w, h))
+}
+
 pub struct Factories {
     pub d2d: ID2D1Factory,
     pub write: IDWriteFactory,

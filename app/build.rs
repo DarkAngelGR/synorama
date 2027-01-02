@@ -3,6 +3,15 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\synorama.manifest");
     println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+    // Windows' own libraries come from System32 only, never from beside the program: a download
+    // is opened in a folder where anything else may have been saved too.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    // That does not reach what those libraries need themselves, so the ones Windows does not already
+    // guard wait until main.rs has said the same for the whole program.
+    for name in ["cfgmgr32", "crypt32", "d2d1", "d3d11", "dwmapi", "dwrite", "mfplat", "mfreadwrite", "propsys", "winhttp", "wtsapi32"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{name}.dll");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     println!("cargo:rerun-if-changed=synorama.manifest");
 
     let out = std::env::var("OUT_DIR").unwrap();

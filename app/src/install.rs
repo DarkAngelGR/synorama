@@ -6,6 +6,7 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -124,6 +125,13 @@ pub fn install() -> std::result::Result<PathBuf, String> {
     Ok(program)
 }
 
+/// A program of Windows itself, by its full path. By name alone, one beside Synorama would win.
+pub fn of_windows(name: &str) -> PathBuf {
+    let mut text = [0u16; 260];
+    let used = unsafe { GetSystemWindowsDirectoryW(Some(&mut text)) } as usize;
+    PathBuf::from(String::from_utf16_lossy(text.get(..used).unwrap_or_default())).join(name)
+}
+
 pub fn start(program: &Path, argument: &str) -> bool {
     let mut command = std::process::Command::new(program);
     if !argument.is_empty() {
@@ -221,19 +229,47 @@ pub fn uninstall(quiet: bool, turn: HANDLE, busy: bool) {
     for (name, _) in PAPERS {
         let _ = std::fs::remove_file(folder.join(name));
     }
-    // A program cannot delete itself while it runs, so this waits a moment. The folder goes only if it is empty.
-    let _ = std::process::Command::new("cmd.exe")
-        .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & del /q \"%SYNORAMA_FILE%\" & rmdir \"%SYNORAMA_FOLDER%\"")
+    let _ = remove_soon(&program, &folder).spawn();
+}
+
+/// A program cannot delete itself while it runs, so this waits a moment. The folder goes only if it is empty.
+fn remove_soon(program: &Path, folder: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(of_windows("System32\\cmd.exe"));
+    command
+        .raw_arg("/d /s /c \"\"%SYNORAMA_WAIT%\" -n 3 127.0.0.1 >nul & del /q \"%SYNORAMA_FILE%\" & rmdir \"%SYNORAMA_FOLDER%\"\"")
+        .env("SYNORAMA_WAIT", of_windows("System32\\ping.exe"))
         .env("SYNORAMA_FILE", program)
-        .env("SYNORAMA_FOLDER", &folder)
-        .current_dir(std::env::temp_dir())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn();
+        .env("SYNORAMA_FOLDER", folder)
+        .current_dir(of_windows("System32"))
+        .creation_flags(CREATE_NO_WINDOW.0);
+    command
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_is_cleared_away() {
+        let folder = std::env::temp_dir().join(format!("synorama test & co {}", std::process::id()));
+        let program = folder.join("Synorama.exe");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&program, "x").unwrap();
+        // Anything else in the folder is not ours to remove.
+        std::fs::write(folder.join("other.txt"), "x").unwrap();
+        remove_soon(&program, &folder).status().unwrap();
+        assert!(!program.exists() && folder.join("other.txt").exists());
+        std::fs::remove_file(folder.join("other.txt")).unwrap();
+        remove_soon(&program, &folder).status().unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn windows_programs_are_found() {
+        for name in ["explorer.exe", "System32\\cmd.exe", "System32\\ping.exe"] {
+            assert!(of_windows(name).is_absolute() && of_windows(name).is_file(), "{name}");
+        }
+    }
 
     #[test]
     fn versions_are_compared_as_numbers() {

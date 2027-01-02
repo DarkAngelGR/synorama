@@ -304,8 +304,7 @@ impl Browser {
 fn preview(wic: &IWICImagingFactory, path: &Path, size: (u32, u32)) -> Result<Vec<u8>> {
     unsafe {
         let frame = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
-        let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h)?;
+        let (w, h) = crate::draw::reasonable(&frame)?;
         let (cut_w, cut_h) = (w.min(h * size.0 / size.1).max(1), h.min(w * size.1 / size.0).max(1));
         let clipper = wic.CreateBitmapClipper()?;
         clipper.Initialize(&frame, &WICRect { X: ((w - cut_w) / 2) as i32, Y: ((h - cut_h) / 2) as i32, Width: cut_w as i32, Height: cut_h as i32 })?;

@@ -30,6 +30,7 @@ and sent only to the typed address, redirects are never followed), no admin righ
 with one exception the user asked for: the see-through taskbar. When it is on, Explorer loads a small helper (`app/clear`)
 through Windows' own interface for developer tools (xamlOM.h). It changes the opacity, colour and blur of the taskbar's background and
 nothing else, puts it back when Synorama ends or crashes, and is never loaded while the option is off. Games are not touched.
+Windows' libraries and programs are taken from Windows' own folder only, never from beside `synorama.exe` (build.rs, start of main.rs).
 
 **Layout:** `app/src` - `main.rs` (windows, tray, timers), `draw.rs` (Direct2D), `system.rs`
 (volume, stats, media, full screen), `island.rs`, `widgets.rs`, `wallpaper.rs`, `config.rs`,

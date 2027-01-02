@@ -18,6 +18,23 @@ pub struct Event {
     pub title: String,
 }
 
+// ---------- limits ----------
+
+const TOO_BIG: &str = "That calendar is too big to read";
+
+thread_local! {
+    /// Work left for this file, so that no file, however odd, can keep Synorama busy for long.
+    static LEFT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Takes some of what is left. False once it has run out.
+fn spend(work: usize) -> bool {
+    LEFT.with(|l| {
+        l.set(l.get().saturating_sub(work as i64));
+        l.get() > 0
+    })
+}
+
 // ---------- dates ----------
 
 /// Days since 1970 of a date. Months outside 1 to 12 carry over into other years.
@@ -100,7 +117,7 @@ fn day_name(s: &str) -> Option<i64> {
 impl Rule {
     fn read(text: &str) -> Option<Rule> {
         let mut r = Rule { every: Every::Day, interval: 1, count: None, until: None, weekdays: vec![], month_days: vec![], months: vec![], positions: vec![], week_start: 1 };
-        let numbers = |v: &str| v.split(',').filter_map(|n| n.trim().parse().ok()).collect::<Vec<i64>>();
+        let numbers = |v: &str| v.split(',').filter_map(|n| n.trim().parse().ok()).take(62).collect::<Vec<i64>>();
         let mut known = false;
         for (name, v) in text.split(';').filter_map(|p| p.split_once('=')) {
             match name.to_ascii_uppercase().as_str() {
@@ -125,6 +142,7 @@ impl Rule {
                             let at = d.len().checked_sub(2).filter(|at| d.is_char_boundary(*at))?;
                             Some((d[..at].trim_start_matches('+').parse().unwrap_or(0), day_name(&d[at..])?))
                         })
+                        .take(100)
                         .collect()
                 }
                 "BYMONTHDAY" => r.month_days = numbers(v),
@@ -180,7 +198,11 @@ impl Rule {
         };
         let skip = (ahead / (length * self.interval) - 1).max(0);
         let (mut out, mut seen) = (Vec::new(), 0);
+        let work = (1 + self.weekdays.len() + self.month_days.len() + self.positions.len()) * self.months.len().max(1);
         for k in skip..skip + 20_000 {
+            if !spend(work) {
+                break;
+            }
             let step = k * self.interval;
             let (begins, mut found) = match self.every {
                 Every::Day => (day + step, vec![day + step]),
@@ -289,6 +311,9 @@ struct Zone {
 impl Zone {
     /// Seconds ahead of universal time.
     fn offset(&self, at: Wall) -> i64 {
+        if !spend(self.seasons.iter().map(|s| 1 + s.dates.len() / 4).sum()) {
+            return 0;
+        }
         let current = self.seasons.iter().filter_map(|s| Some((s.began(at)?, s.offset))).max_by_key(|s| s.0);
         current.map(|s| s.1).or_else(|| self.seasons.iter().min_by_key(|s| s.start).map(|s| s.before)).unwrap_or(0)
     }
@@ -327,7 +352,7 @@ fn split(line: &str) -> Option<(String, Option<&str>, &str)> {
     })?.0;
     let mut parts = line[..colon].split(';');
     let name = parts.next()?.to_ascii_uppercase();
-    let zone = parts.find_map(|p| p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("TZID"))).map(|(_, v)| v.trim_matches('"'));
+    let zone = parts.find_map(|p| p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("TZID"))).map(|(_, v)| v.trim_matches('"')).filter(|v| v.len() <= 200);
     Some((name, zone, &line[colon + 1..]))
 }
 
@@ -361,17 +386,19 @@ struct Entry {
     cancelled: bool,
 }
 
-/// The events between two moments on this PC's clock, in order. Nothing if this is not a calendar.
+/// The events between two moments on this PC's clock, in order, or what is wrong with the file.
 /// `local` turns universal time into the time here.
-pub fn read(text: &str, from: Wall, to: Wall, local: impl Fn(i64) -> Wall) -> Option<Vec<Event>> {
-    if !text.trim_start_matches('\u{feff}').trim_start().get(..15)?.eq_ignore_ascii_case("BEGIN:VCALENDAR") {
-        return None;
+pub fn read(text: &str, from: Wall, to: Wall, local: impl Fn(i64) -> Wall) -> Result<Vec<Event>, &'static str> {
+    if !text.trim_start_matches('\u{feff}').trim_start().get(..15).is_some_and(|t| t.eq_ignore_ascii_case("BEGIN:VCALENDAR")) {
+        return Err("That link is not a calendar. Look for one that ends with .ics");
     }
+    LEFT.set(50_000_000);
     // Long lines are cut in pieces; the rest starts with a space.
     let mut lines: Vec<String> = Vec::new();
     for line in text.split('\n').map(|l| l.trim_end_matches('\r')) {
         match (line.strip_prefix([' ', '\t']), lines.last_mut()) {
             (Some(more), Some(last)) => last.push_str(more),
+            _ if !spend(20) => return Err(TOO_BIG),
             _ => lines.push(line.to_string()),
         }
     }
@@ -382,6 +409,7 @@ pub fn read(text: &str, from: Wall, to: Wall, local: impl Fn(i64) -> Wall) -> Op
             "BEGIN" => {
                 let what = value.trim().to_ascii_uppercase();
                 match what.as_str() {
+                    "VEVENT" if !spend(200) => return Err(TOO_BIG),
                     "VEVENT" => entries.push(Entry::default()),
                     "VTIMEZONE" => zones.push(Zone::default()),
                     "STANDARD" | "DAYLIGHT" => {
@@ -400,7 +428,7 @@ pub fn read(text: &str, from: Wall, to: Wall, local: impl Fn(i64) -> Wall) -> Op
             }
             _ => {}
         }
-        let times = || value.split(',').filter_map(|v| Time::read(v.split('/').next()?, zone));
+        let times = || value.split(',').filter_map(|v| Time::read(v.split('/').next()?, zone)).take_while(|_| spend(40));
         match inside.last().map(String::as_str) {
             Some("VTIMEZONE") if name == "TZID" => {
                 if let Some(z) = zones.last_mut() {
@@ -438,7 +466,7 @@ pub fn read(text: &str, from: Wall, to: Wall, local: impl Fn(i64) -> Wall) -> Op
         }
     }
 
-    let zone_of = |t: &Time| t.zone.as_ref().filter(|_| !t.utc).and_then(|id| zones.iter().find(|z| z.id == *id));
+    let zone_of = |t: &Time| t.zone.as_ref().filter(|_| !t.utc && spend(1 + zones.len() / 4)).and_then(|id| zones.iter().find(|z| z.id == *id));
     // Times with a zone become universal. Those without one mean the same hour everywhere.
     let fixed = |t: &Time| t.utc || zone_of(t).is_some();
     let universal = |t: &Time| t.at - zone_of(t).map_or(0, |z| z.offset(t.at));
@@ -466,8 +494,11 @@ pub fn read(text: &str, from: Wall, to: Wall, local: impl Fn(i64) -> Wall) -> Op
             None => vec![start.at],
         };
         starts.extend(e.extra.iter().map(|t| t.at));
-        let without: Vec<i64> = e.without.iter().map(universal).collect();
+        let without: std::collections::HashSet<i64> = e.without.iter().map(universal).collect();
         for at in starts {
+            if !spend(1) {
+                return Err(TOO_BIG);
+            }
             let this = Time { at, ..start.clone() };
             let moment = universal(&this);
             if without.contains(&moment) || (e.replaces.is_none() && replaced.contains(&(e.id.as_str(), moment))) {
@@ -475,15 +506,19 @@ pub fn read(text: &str, from: Wall, to: Wall, local: impl Fn(i64) -> Wall) -> Op
             }
             let (begins, ends) = if fixed(&this) { (local(moment), local(moment + lasts)) } else { (at, at + lasts) };
             if ends.max(begins + 1) > from && begins < to {
+                spend(100);
                 let title = if e.title.is_empty() { "Busy".into() } else { e.title.clone() };
                 out.push(Event { start: begins, end: ends, all_day: start.whole_day, title });
             }
         }
     }
+    if !spend(0) {
+        return Err(TOO_BIG);
+    }
     out.sort_by(|a, b| (a.start, !a.all_day, &a.title).cmp(&(b.start, !b.all_day, &b.title)));
     out.dedup();
     out.truncate(1000);
-    Some(out)
+    Ok(out)
 }
 
 // ---------- what is shown ----------
@@ -657,7 +692,7 @@ mod tests {
     #[test]
     fn odd_files_do_no_harm() {
         for bad in ["", "<html>no</html>", "BEGIN:VCALENDA", "ééééééééééééééé"] {
-            assert!(read(bad, 0, 1, |t| t).is_none());
+            assert!(read(bad, 0, 1, |t| t).is_err());
         }
         let odd = file("BEGIN:VEVENT\nDTSTART:2027\nRRULE:FREQ=SECONDLY\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART;X=\"a:b\":20270102T100000\nSUMMARY:One\\, two\\nthr\n ee\nBEGIN:VALARM\nSUMMARY:no\nDURATION:PT5M\nEND:VALARM\nDURATION:PT1H30M\nRRULE:FREQ=MONTHLY;BYDAY=é\nEND:VEVENT\nEND:END\nEND:VEVENT");
         let found = read(&odd, at("20270101"), at("20270110"), |t| t).unwrap();
@@ -677,6 +712,29 @@ mod tests {
         let e = &a.events[1];
         assert_eq!((e.day(now), e.hours()), ("Tomorrow".into(), "10:00 - 11:00".into()));
         assert_eq!(a.events[4].day(now), "Thu 7 Jan");
+    }
+
+    #[test]
+    fn a_hostile_calendar_cannot_hold_things_up() {
+        let (from, to) = (at("20270101"), at("20270301"));
+        let event = |rule: &str, more: &str| format!("BEGIN:VEVENT\nUID:a\nDTSTART;TZID=America/New_York:19000101T090000\n{rule}\n{more}\nSUMMARY:x\nEND:VEVENT\n");
+        let days = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"].join(",");
+        let months = "1,2,3,4,5,6,7,8,9,10,11,12,".repeat(50);
+        let tries = [
+            ("counted from long ago", file(&event("RRULE:FREQ=DAILY;COUNT=99999999", "").repeat(40_000))),
+            ("long lists", file(&event(&format!("RRULE:FREQ=YEARLY;COUNT=99999999;BYMONTH={months};BYDAY={};BYSETPOS={}", vec![days.as_str(); 100].join(","), "-9223372036854775808,9223372036854775807,1,".repeat(50)), "").repeat(3000))),
+            ("long overlapping events", file(&event("RRULE:FREQ=DAILY", "DURATION:P400D").repeat(40_000))),
+            ("many exceptions", file(&event("RRULE:FREQ=DAILY", &format!("EXDATE;TZID=America/New_York:{}", "20270101T090000,".repeat(1_000_000))))),
+            ("a long zone name", file(&event("", &format!("EXDATE;TZID={}:{}", "z".repeat(1_000_000), "20270101T090000,".repeat(500_000))))),
+            ("many zones", file(&format!("{}{}", "BEGIN:VTIMEZONE\nTZID:a\nBEGIN:STANDARD\nEND:STANDARD\nEND:VTIMEZONE\n".repeat(50_000), event("", "").repeat(50_000)))),
+            ("empty lines", file(&"\n".repeat(10_000_000))),
+        ];
+        for (name, text) in tries {
+            let began = std::time::Instant::now();
+            let found = read(&text, from, to, |t| t).map(|e| e.len());
+            println!("{name}: {found:?} in {:?}", began.elapsed());
+            assert!(began.elapsed().as_secs() < 20, "{name}: {:?}", began.elapsed());
+        }
     }
 
     #[test]

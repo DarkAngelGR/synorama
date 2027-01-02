@@ -352,7 +352,7 @@ pub fn calendar_link(typed: &str) -> std::result::Result<(Url, String), &'static
 fn events(link: &str, from: Wall, to: Wall) -> std::result::Result<Vec<Event>, &'static str> {
     let (url, path) = calendar_link(link)?;
     match web::send(w!("GET"), &url, &path, "", None, 25, 20_000_000) {
-        Ok((200, bytes)) => calendar::read(&String::from_utf8_lossy(&bytes), from, to, calendar::here).ok_or("That link is not a calendar. Look for one that ends with .ics"),
+        Ok((200, bytes)) => calendar::read(&String::from_utf8_lossy(&bytes), from, to, calendar::here),
         Ok((300..=399, _)) => Err("That link leads somewhere else. Copy the .ics link itself"),
         Ok((401 | 403 | 404 | 410, _)) => Err("The calendar is not at that link any more"),
         _ => Err("Could not reach your calendar"),

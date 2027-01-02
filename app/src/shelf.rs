@@ -103,7 +103,7 @@ impl Shelf {
 /// Shows the file in Explorer.
 pub fn reveal(path: &Path) {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    let _ = std::process::Command::new(crate::install::of_windows("explorer.exe")).raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
 /// A shell data object for the files, just like dragging them from Explorer.

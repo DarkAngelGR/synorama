@@ -55,7 +55,7 @@ The result is `app/target/release/synorama.exe`. Settings are kept in `%APPDATA%
 
 Windows has no setting for this, so when it is turned on Explorer loads a small helper (`app/clear`) through Windows' interface for developer tools. It changes only the taskbar's background and puts it back when Synorama closes. It has not been tested with anti-cheat software.
 
-[DESIGN.md](DESIGN.md) explains how the parts fit together.
+[DESIGN.md](DESIGN.md) explains how the parts fit together. [SECURITY.md](SECURITY.md) says how to report a safety problem.
 
 ## Licence
 

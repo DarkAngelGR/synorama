@@ -431,6 +431,7 @@ fn decode(wic: &IWICImagingFactory, stream: &windows::Storage::Streams::IRandomA
         input.InitializeFromMemory(&bytes)?;
         let decoder = wic.CreateDecoderFromStream(&input, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
+        crate::draw::reasonable(&frame)?;
         let converter = wic.CreateFormatConverter()?;
         converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let shrink = |side: u32| -> Result<Vec<u8>> {
